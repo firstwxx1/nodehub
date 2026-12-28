@@ -360,20 +360,129 @@ function serverForm(v = {}) {
 }
 const serverPayload = (f) => { f.traffic_limit = Math.round((f.traffic_limit_gb || 0) * 1073741824); delete f.traffic_limit_gb; return f; };
 
+const CLOUDRUN_REGIONS = {
+  TW: { code: 'TW', label: '台湾 · 彰化', shortName: '台湾彰化', locLabel: '台湾', gcp: 'asia-east1', service: 'tw-vless-node', remark: 'TW-CloudRun', dataDir: '/tmp/tw-node-data', billing: '亚太流量计费' },
+  US: { code: 'US', label: '美国 · 洛杉矶', shortName: '美国洛杉矶', locLabel: '美国', gcp: 'us-west2', service: 'us-la-vless-node', remark: 'US-LA-CloudRun', dataDir: '/tmp/us-la-node-data', billing: '按标准费率计费（标准免费层北美出站仅 1 GB/月）' },
+  SG: { code: 'SG', label: '新加坡', shortName: '新加坡', locLabel: '新加坡', gcp: 'asia-southeast1', service: 'sg-vless-node', remark: 'SG-CloudRun', dataDir: '/tmp/sg-node-data', billing: '亚太流量计费' },
+  GB: { code: 'GB', label: '英国 · 伦敦', shortName: '英国伦敦', locLabel: '英国', gcp: 'europe-west2', service: 'gb-vless-node', remark: 'GB-CloudRun', dataDir: '/tmp/gb-node-data', billing: '欧洲区域流量计费' },
+  DE: { code: 'DE', label: '德国 · 法兰克福', shortName: '德国法兰克福', locLabel: '德国', gcp: 'europe-west3', service: 'de-vless-node', remark: 'DE-CloudRun', dataDir: '/tmp/de-node-data', billing: '欧洲区域流量计费' },
+  BE: { code: 'BE', label: '比利时 · 圣吉斯兰', shortName: '比利时圣吉斯兰', locLabel: '比利时', gcp: 'europe-west1', service: 'be-vless-node', remark: 'BE-CloudRun', dataDir: '/tmp/be-node-data', billing: '欧洲区域流量计费' },
+  IN: { code: 'IN', label: '印度 · 孟买', shortName: '印度孟买', locLabel: '印度', gcp: 'asia-south1', service: 'in-vless-node', remark: 'IN-CloudRun', dataDir: '/tmp/in-node-data', billing: '亚太流量计费' },
+};
+
+function resolveCloudRunRegion(code) {
+  const c = String(code || '').trim().toUpperCase();
+  if (c === 'UK') return CLOUDRUN_REGIONS.GB;
+  return CLOUDRUN_REGIONS[c] || CLOUDRUN_REGIONS.TW;
+}
+
+function buildCloudRunPrompt({ region, domain, masterUrl, token, serverName } = {}) {
+  const r = resolveCloudRunRegion(region);
+  const dom = String(domain || '').trim();
+  const master = String(masterUrl || location.origin).replace(/\/+$/, '');
+  const tok = String(token || '').trim() || '<填入你保存的 NODEHUB_TOKEN>';
+  const srvLabel = String(serverName || r.remark).trim();
+  const domainLine = dom
+    ? `- 绑定域名：${dom}（如已在旧服务绑定则先解绑或直接覆盖原服务）`
+    : '- 绑定域名：部署前向我确认要绑定的 .cloud.run 域名（前缀≥6位，避开 panel 等保留词），或直接选择默认 .run.app 域名';
+  const preCheck = dom
+    ? `先检查项目类型与可用区域：Starter Tier 若未锁定且不包含 ${r.gcp}（${r.label}）先停下告知我；标准项目拟部署至 ${r.gcp} 并提醒${r.billing}。如原有旧版独立面板服务占用 ${dom}，请先告知确认覆盖或迁移域名后再部署。`
+    : `先检查项目类型与可用区域：Starter Tier 若未锁定且不包含 ${r.gcp}（${r.label}）先停下告知我；标准项目拟部署至 ${r.gcp} 并提醒${r.billing}。随后在对话中向我确认要绑定的域名（若支持交互提问工具请优先使用，不要用终端 read -p），等我回复后再创建资源并部署。`;
+  return `构建并部署单容器 VLESS-XHTTP（端到端 h2c）${r.shortName}节点到 Cloud Run，并原生接入我的 NodeHub 主控（多用户同步 + 流量上报 + 无头模式）：
+- 服务名 / 区域 / 节点标识 / 数据目录：${r.service} / ${r.gcp}（${r.label}）/ ${r.remark} / ${r.dataDir}
+${domainLine}
+- NodeHub 接入凭据（仅通过部署环境变量或被 .gcloudignore 排除的本地 --env-vars-file 注入，绝不写入源码或打印到日志）：
+  NODEHUB_MASTER=${master}
+  NODEHUB_TOKEN=${tok}
+
+【前置检查】
+${preCheck}
+
+【环境与部署约束】
+Starter Tier 禁用绑卡、Secret Manager、gcloud services enable、改 IAM、Dockerfile/builds submit、firebase deploy、独立 Firebase/Firestore 资源及明文固定代理 UUID/密码环境变量（所有代理用户 UUID 均在运行时从 NodeHub 动态拉取）。部署使用 \`--no-build --base-image=nodejs22 --run-upload\`；\`.gcloudignore\` 保留 \`bin/\`（纯 Node.js 22 内置模块可零 npm 依赖，若有依赖则保留 \`node_modules/\`），排除 \`Dockerfile\`、\`tests/\`、\`scripts/\`、\`data/\`、\`.env*\`、\`*env*.yaml\`。
+
+【核心架构与调优】
+1. Node.js 22（纯内置模块，零重型依赖）+ Xray-core v26（\`linux/amd64\` + \`geoip.dat\`/\`geosite.dat\`）；启动 Xray 前务必在 Node 代码中主动执行 \`fs.chmodSync(xrayBin, 0o755)\`，防止 Windows 本机 \`--run-upload\` 丢失可执行权限导致 \`EACCES\`。
+2. Cloud Run 参数：\`--use-http2\`（8080 h2c）、\`gen2\`、\`cpu=1000m\`、\`memory=512Mi\`、\`max-instances=1\`、\`concurrency=1000\`、\`timeout=3600\`、\`--no-cpu-boost\`。环境变量：\`NODE_ENV=production\`、\`OUTBOUND_STRATEGY=UseIPv4v6\`、\`BLOCK_PRIVATE_IP=1\`、\`BLOCK_BITTORRENT=1\`、\`BLOCK_QUIC=1\`、\`XRAY_LOG_LEVEL=warning\`、\`HEARTBEAT_SEC=15\`、\`NODEHUB_MASTER\`、\`NODEHUB_TOKEN\`、\`DATA_DIR=${r.dataDir}\`。
+3. \`server.js\`：纯明文 HTTP/2（\`http2.createServer\`，\`maxConcurrentStreams=1000\`、\`initialWindowSize=2MiB\`）；入站 session \`setTimeout(0)\` 且入站与按上游端口维护的持久化上游 H2 接收窗口均设 \`64MiB\`（\`client.setLocalWindowSize\` 必须放进 \`'connect'\` 回调里），上游自动重连且 Xray 重载时重置；回环转发剥离 \`x-forwarded-for\`，\`GET\`/\`HEAD\` 设 \`endStream:true\` 不 \`pipe(req)\`；按 \`lib/xray.js\` 导出的路由表将命中的 XHTTP（\`settings.path\` 前缀）或可选 gRPC（\`/<service_name>/\` 前缀，端到端 h2c 原生兼容 sing-box；注意 Cloud Run \`--use-http2\` 不支持 WebSocket）请求转发至对应回环高端口；若冷启动首包到达时首次同步尚未完成，等待初始化 Promise（最多 5s）后再转发，避免首包 502；未命中代理路径返回普通伪装静态页或 404，\`/healthz\` 仅返回 \`{"ok":true}\`，不暴露独立管理面板与任何凭据/UUID。
+4. \`lib/xray.js\`（v26 语法）：仅处理 NodeHub 下发中 \`core==="xray"\`、\`protocol==="vless"\`、\`settings.network\` 为 \`xhttp\` 或 \`grpc\` 且 \`users.length>0\` 的节点；**务必忽略 \`node.port\`（443）**，为每个入站分配不冲突的本地回环高端口 \`127.0.0.1:(18080 + index)\` 并向 \`server.js\` 暴露路由映射；入站 tag 固定为 \`n<node.id>\`，\`clients\` 写入 \`{id:u.uuid, email:u.key, level:0}\`，\`decryption:"none"\`，\`xhttpSettings:{path,mode:"auto"}\` / \`grpcSettings:{serviceName}\`；启用 \`api\`（\`127.0.0.1:10085\`, \`StatsService\`）、\`stats:{}\` 与 \`policy\`（\`statsUserUplink\`/\`statsUserDownlink\`/\`statsInboundUplink\`/\`statsInboundDownlink\`）；拦截 \`geoip:private\`/bittorrent/\`udp:443\`；\`direct\` 用 \`streamSettings.sockopt.domainStrategy\`。若所有有效节点均无活跃用户，主动停止运行中的 Xray 子进程确保已停用/超额用户立刻断开。
+5. \`lib/nodehub.js\`（严格契合 NodeHub \`/agent/v1/*\` 线协议）：
+   - 冷启动立即拉取 \`GET \${NODEHUB_MASTER}/agent/v1/config\`（\`Authorization: Bearer \${NODEHUB_TOKEN}\`），渲染配置并按配置内容 SHA-256 去重启动 Xray（避免首条心跳带 \`agent_version\` 导致重复重启），同时发送首次 \`POST /agent/v1/heartbeat\`（携带 \`agent_version:"cloudrun-1.0.0"\`、\`hostname\`/\`os\`/\`arch\`、\`cpu_cores\`/\`mem_total\`/\`mem_used\`/\`uptime\` **一律 \`Math.floor\` 取整避免浮点导致 Go \`uint64\` 400**、容器实测出口 IPv4 \`public_ipv4\`、\`core_versions:{xray}\`、\`core_running:{xray}\`、\`config_version\`、\`apply_error\`）。
+   - 活跃期间每 \`HEARTBEAT_SEC\` 秒发送心跳，收到新 \`config_version\` 时先采集并缓存待上报流量，再拉取配置热重载 Xray（重置上游 H2 连接）；收到 \`restart_core\`/\`reload\` 命令执行后立即触发一次 \`POST /agent/v1/report\` 回传 \`results\`。
+   - 流量采集与上报：按心跳返回的 \`report_every\` 周期（默认 60s）、每次 Xray 热重载/停止前，以及**收到 \`SIGTERM\` 缩容信号时（Cloud Run 10 秒优雅退出窗口内）**，调用 \`bin/xray api statsquery --server=127.0.0.1:10085 -reset\`，将 protobuf JSON 中字符串形式的 \`value\` 显式用 \`Number(stat.value || 0)\` 转为整数，仅匹配 \`user>>>n(\\d+)\\.([up]\\d+)>>>traffic>>>(uplink|downlink)\` 与 \`inbound>>>n(\\d+)>>>traffic>>>(uplink|downlink)\`（忽略 \`inbound>>>api>>>...\` 与 \`outbound>>>...\`），严格按 Go 结构体字段发送至 \`POST /agent/v1/report\`：\`{"traffic":[{"node_id":<int>,"key":"<完整user.key>","up":<int>,"down":<int>}],"node_stats":[{"node_id":<int>,"up":<int>,"down":<int>}],"online":[],"results":[{"id":<int>,"ok":<bool>,"output":"<string>"}]}\`。
+
+【验证与交付】
+跑通 \`npm test\`、本地 TLS h2（\`stream-one\`/\`stream-up\`/\`packet-up\`）测试，以及 Mock NodeHub 测试（覆盖整数字段心跳、热重载前流量缓存、空用户停进程、命令即时回传与 \`SIGTERM\` 刷盘）；线上部署后确认：1）NodeHub 后台「${srvLabel}」显示在线及${r.locLabel}出口 IPv4、无泄露日志；2）用 NodeHub 用户的订阅实测出口 \`loc=${r.code}\` 且返回 IPv4（非 IPv6）、YouTube 页面/评论（\`/youtubei/v1/next\`）200 与 25 并发；3）NodeHub 后台成功累计该用户流量且用户停用/超额后自动断开。${dom ? '' : '交付时提醒在 NodeHub 将实际 Cloud Run 域名回填至服务器连接地址与节点 SNI（节点点击「⚡ 一键填入 Cloud Run VLESS-XHTTP 推荐配置」）。'}`;
+}
+
+function cloudRunPromptSection({ region, domain, masterUrl, token, editableToken }) {
+  const r = resolveCloudRunRegion(region);
+  const regOpts = Object.values(CLOUDRUN_REGIONS).map((x) => [x.code, `${x.code} · ${x.label} (${x.gcp})`]);
+  return `<div class="form mt" id="crPromptForm">
+    <h4 style="margin-top:4px">☁️ Cloud Run 方案 B 一键部署提示词（NodeHub 原生接入版）</h4>
+    ${inp('目标地区', 'cr_region', r.code, { opts: regOpts })}
+    ${inp('绑定域名（可选）', 'cr_domain', domain || '', { ph: '例如 tw-edge-xxx.cloud.run，留空由部署时确认' })}
+    ${editableToken ? inp('NODEHUB_MASTER', 'cr_master', masterUrl || location.origin) : ''}
+    ${editableToken ? inp('NODEHUB_TOKEN', 'cr_token', token || '', { ph: '粘贴保存的令牌（留空则输出占位符）' }) : ''}
+    <div class="field full">
+      <label>完整部署提示词（实时同步上方参数，可直接发给 AI 部署）</label>
+      <textarea class="inp" id="crPromptText" rows="12" readonly style="min-height:220px;line-height:1.5"></textarea>
+    </div>
+  </div>
+  <div class="btns mt">
+    <button type="button" class="btn primary" id="copyCrPrompt">${icon('copy')}一键复制完整部署提示词</button>
+  </div>`;
+}
+
+function wireCloudRunPromptBox(root, { masterUrl, token, serverName } = {}) {
+  const box = $('#crPromptForm', root);
+  const ta = $('#crPromptText', root);
+  if (!box || !ta) return;
+  const render = () => {
+    const region = ($('[name="cr_region"]', box) || {}).value || 'TW';
+    const domain = ($('[name="cr_domain"]', box) || {}).value || '';
+    const master = ($('[name="cr_master"]', box) || {}).value || masterUrl || location.origin;
+    const tok = ($('[name="cr_token"]', box) || {}).value ?? token ?? '';
+    ta.value = buildCloudRunPrompt({ region, domain, masterUrl: master, token: tok, serverName });
+  };
+  box.addEventListener('input', render);
+  box.addEventListener('change', render);
+  render();
+  const btn = $('#copyCrPrompt', root);
+  if (btn) btn.onclick = () => copy(ta.value);
+}
+
+async function showCloudRunPromptModal(server = null) {
+  let masterUrl = location.origin;
+  try {
+    const st = await api('GET', '/api/settings');
+    if (st && st.public_url) masterUrl = String(st.public_url).replace(/\/+$/, '');
+  } catch (e) { /* fallback to location.origin */ }
+  const region = (server && server.region) || 'TW';
+  const domain = (server && server.host && !/^\d+(\.\d+){3}$/.test(server.host)) ? server.host : '';
+  const body = `<div class="note info" style="margin-bottom:10px">在下方选择目标地区并填好域名与 <code>NODEHUB_TOKEN</code>，即可一键复制最新版 NodeHub 原生对接提示词（无 Firebase / Firestore，冷启动自动同步用户并上报流量）。若忘记令牌，可在该服务器菜单点击「重置令牌」重新生成并自动带入。</div>` +
+    cloudRunPromptSection({ region, domain, masterUrl, token: '', editableToken: true });
+  const m = modal(server ? `Cloud Run 部署提示词 · ${server.name}` : 'Cloud Run 方案 B 部署提示词生成器', body, { wide: true, cancelText: '关闭' });
+  wireCloudRunPromptBox(m.el, { masterUrl, token: '', serverName: server ? server.name : '' });
+}
+
 function showInstall(res) {
   if (res.server && res.server.serverless) {
     const masterUrl = res.master_url || location.origin;
     const envBlock = `NODEHUB_MASTER=${masterUrl}\nNODEHUB_TOKEN=${res.token}`;
-    modal('Cloud Run / Serverless 接入凭据', `<p style="margin-top:0">将以下环境变量配置到 Cloud Run 服务（或写入 <code>--env-vars-file</code>），容器冷启动时会自动向 NodeHub 拉取最新用户并上报流量：</p>
+    const dom = (res.server.host && !/^\d+(\.\d+){3}$/.test(res.server.host)) ? res.server.host : '';
+    const m = modal('Cloud Run / Serverless 接入凭据与部署提示词', `<p style="margin-top:0">环境变量已生成，下方部署提示词也已自动填入你的 <code>NODEHUB_MASTER</code>、<code>NODEHUB_TOKEN</code> 和域名，可直接一键复制发给部署 AI：</p>
       <div class="codebox" id="crEnv">${esc(envBlock)}</div>
       <div class="btns mt">
-        <button type="button" class="btn primary" id="copyCrEnv">${icon('copy')}复制环境变量</button>
+        <button type="button" class="btn" id="copyCrEnv">${icon('copy')}复制环境变量</button>
         <button type="button" class="btn" id="copyCrTok">${icon('copy')}仅复制 Token</button>
       </div>
-      <div class="note mt">令牌只显示这一次。丢失后可在服务器菜单里「重置令牌」并更新 Cloud Run 的 <code>NODEHUB_TOKEN</code>。<br>下一步：在「节点 → 高级节点」新建节点，点「⚡ 一键填入 Cloud Run VLESS-XHTTP 推荐配置」即可。</div>
-      <details class="mt"><summary class="muted" style="cursor:pointer;font-size:12.5px">查看传统 VPS 安装命令</summary><div class="codebox mt">${esc(res.install_command)}</div></details>`, { cancelText: '完成' });
-    $('#copyCrEnv').onclick = () => copy(envBlock);
-    $('#copyCrTok').onclick = () => copy(res.token);
+      ${cloudRunPromptSection({ region: res.server.region, domain: dom, masterUrl, token: res.token, editableToken: false })}
+      <div class="note mt">令牌只显示这一次。丢失后可在服务器菜单里「重置令牌」重新生成。<br>提示：部署前请先到「节点 → 高级节点」选该服务器并点「⚡ 一键填入 Cloud Run VLESS-XHTTP 推荐配置」建好节点，容器启动后即可自动上线。</div>
+      <details class="mt"><summary class="muted" style="cursor:pointer;font-size:12.5px">查看传统 VPS 安装命令</summary><div class="codebox mt">${esc(res.install_command)}</div></details>`, { wide: true, cancelText: '完成' });
+    $('#copyCrEnv', m.el).onclick = () => copy(envBlock);
+    $('#copyCrTok', m.el).onclick = () => copy(res.token);
+    wireCloudRunPromptBox(m.el, { masterUrl, token: res.token, serverName: res.server.name });
     return;
   }
   modal('安装 Agent', `<p style="margin-top:0">在 VPS 上以 root 运行以下命令，Agent 会自动安装 Xray 与 sing-box 并连接到面板：</p>
@@ -559,7 +668,7 @@ PAGES.servers = async (el) => {
     const list = await api('GET', '/api/servers');
     srvList = list;
     const standby = list.filter((s) => !s.online && s.serverless && s.last_seen).length;
-    const head = topbar('服务器', `${list.filter((s) => s.online).length} / ${list.length} 在线${standby ? `（${standby} 休眠待命）` : ''}`, `<button class="btn" data-act="dualCmd">⚡ 新机一键四协议全栈</button><button class="btn primary" data-act="add">${icon('plus')}添加服务器</button>`);
+    const head = topbar('服务器', `${list.filter((s) => s.online).length} / ${list.length} 在线${standby ? `（${standby} 休眠待命）` : ''}`, `<button class="btn" data-act="crPrompt">☁️ Cloud Run 提示词</button><button class="btn" data-act="dualCmd">⚡ 新机一键四协议全栈</button><button class="btn primary" data-act="add">${icon('plus')}添加服务器</button>`);
     if (!list.length) { el.innerHTML = head + `<div class="card empty">还没有服务器。点击右上角「添加服务器」，在 VPS 上运行一条安装命令即可接入。</div>`; return; }
     el.innerHTML = head + `<div class="card tbl-wrap"><table class="tbl"><thead><tr><th>服务器</th><th>状态</th><th>CPU</th><th>内存</th><th>磁盘</th><th>网速</th><th>本期流量</th><th>到期</th><th>Agent / 配置</th><th></th></tr></thead><tbody>
     ${list.map((s) => {
@@ -582,12 +691,14 @@ PAGES.servers = async (el) => {
         <td><div class="cell-2"><span>${s.agent_version ? 'v' + esc(s.agent_version) : '<span class="faint">—</span>'} · ${s.node_count} 节点</span>
           <small title="${esc(s.apply_error)}" class="${cfgOk ? '' : 'bad-t'}">${s.last_seen ? (cfgOk ? '配置已同步 ' + esc((s.applied_version || '').slice(0, 6)) : '⚠ ' + esc((s.apply_error || '').slice(0, 40))) : ''}</small>
           <small>${st.core_versions ? Object.entries(st.core_versions).filter(([, v]) => v).map(([k, v]) => `${k === 'singbox' ? 'sing-box' : k} ${esc(v)}${st.core_running && st.core_running[k] ? '' : ' (停)'}`).join(' · ') : ''}</small></div></td>
-        <td>${menu([['dualStack', '⚡ 一键四协议全栈 (Reality + Hy2 + CDN + WARP)'], ['edit', '编辑'], ['detail', '详情与命令记录'], ['adopt', '接入原版脚本节点'], ['import', '导入现有节点（由 NodeHub 接管）'], ['token', '重置令牌 / 安装命令'], ['cmd:restart_core', '重启内核'], ['cmd:reload', '重新下发配置'], ['cmd:unlock_test', '解锁检测'], ['cmd:upgrade_agent', '升级 Agent'], ['resetTraffic', '重置本期流量'], ['del', '删除', 'danger']])}</td>
+        <td>${menu([s.serverless ? ['crPromptRow', '☁️ Cloud Run 部署提示词'] : ['dualStack', '⚡ 一键四协议全栈 (Reality + Hy2 + CDN + WARP)'], ['edit', '编辑'], ['detail', '详情与命令记录'], !s.serverless && ['adopt', '接入原版脚本节点'], !s.serverless && ['import', '导入现有节点（由 NodeHub 接管）'], ['token', s.serverless ? '重置令牌 / 查看部署提示词' : '重置令牌 / 安装命令'], ['cmd:restart_core', '重启内核'], ['cmd:reload', '重新下发配置'], !s.serverless && ['cmd:unlock_test', '解锁检测'], !s.serverless && ['cmd:upgrade_agent', '升级 Agent'], ['resetTraffic', '重置本期流量'], ['del', '删除', 'danger']])}</td>
       </tr>`;
     }).join('')}</tbody></table></div>`;
   };
   const cmd = (type) => async (id) => { await api('POST', `/api/servers/${id}/command`, { type }); toast('命令已下发，Agent 下次心跳时执行'); };
   bind(el, {
+    crPrompt: () => showCloudRunPromptModal(null),
+    crPromptRow: (id) => { const sv = srvList.find((x) => String(x.id) === String(id)); showCloudRunPromptModal(sv || null); },
     dualCmd: () => showDualStackCommandModal(),
     dualStack: (id) => { const sv = srvList.find((x) => String(x.id) === String(id)); if (sv) dualStackModal(sv, load); },
     add: () => modal('添加服务器', serverForm(), { ok: async (m) => { const res = await api('POST', '/api/servers', serverPayload(readForm(m))); await load(); showInstall(res); } }),
