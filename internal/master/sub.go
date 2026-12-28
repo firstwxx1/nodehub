@@ -157,7 +157,10 @@ func shareLink(sn subNode, u *store.User) string {
 				q.Set("host", st.Host)
 			}
 			if st.Network == "xhttp" {
-				q.Set("mode", "auto")
+				q.Set("mode", orStr(st.XHTTPMode, "auto"))
+				if extra := strings.TrimSpace(st.XHTTPExtra); extra != "" {
+					q.Set("extra", extra)
+				}
 			}
 		case "grpc":
 			q.Set("serviceName", st.ServiceName)
@@ -309,11 +312,18 @@ func clashProxy(sn subNode, u *store.User) map[string]any {
 			p["network"] = "grpc"
 			p["grpc-opts"] = map[string]any{"grpc-service-name": st.ServiceName}
 		case "xhttp":
+			if n.Protocol != "vless" {
+				return false // Mihomo only supports xhttp on VLESS
+			}
 			p["network"] = "xhttp"
 			o := map[string]any{"path": orStr(st.Path, "/")}
 			if st.Host != "" {
 				o["host"] = st.Host
 			}
+			if st.XHTTPMode != "" {
+				o["mode"] = st.XHTTPMode
+			}
+			applyClashXHTTPExtra(o, st.XHTTPExtra)
 			p["xhttp-opts"] = o
 		default:
 			return false
@@ -422,6 +432,87 @@ func yamlStr(v any) string {
 	return string(b)
 }
 
+// xhttpRangeVal normalizes Xray range values (string "8-16", number 16, or object {"from":8,"to":16})
+// into Mihomo-compatible scalar values (string or integer), rejecting unconvertible objects.
+func xhttpRangeVal(v any) (any, bool) {
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" || s == "0" {
+			return nil, false
+		}
+		return s, true
+	case float64:
+		n := int64(x)
+		if n <= 0 {
+			return nil, false
+		}
+		return n, true
+	case map[string]any:
+		fromF, ok1 := x["from"].(float64)
+		toF, ok2 := x["to"].(float64)
+		if ok1 && ok2 {
+			f, t := int64(fromF), int64(toF)
+			if f <= 0 && t <= 0 {
+				return nil, false
+			}
+			return fmt.Sprintf("%d-%d", f, t), true
+		}
+	}
+	return nil, false
+}
+
+// applyClashXHTTPExtra maps Xray XHTTP extra JSON fields (including xmux) to Mihomo/Clash Meta xhttp-opts.
+func applyClashXHTTPExtra(opts map[string]any, raw string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return
+	}
+	var ex map[string]any
+	if err := json.Unmarshal([]byte(raw), &ex); err != nil || len(ex) == 0 {
+		return
+	}
+	if v, ok := ex["noGRPCHeader"].(bool); ok {
+		opts["no-grpc-header"] = v
+	}
+	if v, ok := xhttpRangeVal(ex["xPaddingBytes"]); ok {
+		opts["x-padding-bytes"] = v
+	}
+	if v, ok := xhttpRangeVal(ex["scMaxEachPostBytes"]); ok {
+		opts["sc-max-each-post-bytes"] = v
+	}
+	if v, ok := xhttpRangeVal(ex["scMinPostsIntervalMs"]); ok {
+		opts["sc-min-posts-interval-ms"] = v
+	}
+	if xm, ok := ex["xmux"].(map[string]any); ok && len(xm) > 0 {
+		reuse := map[string]any{}
+		if val, ok := xhttpRangeVal(xm["maxConcurrency"]); ok {
+			reuse["max-concurrency"] = val
+		}
+		// max-connections conflicts with max-concurrency in Mihomo; emit only when positive and max-concurrency is unset
+		if _, hasConc := reuse["max-concurrency"]; !hasConc {
+			if val, ok := xhttpRangeVal(xm["maxConnections"]); ok {
+				reuse["max-connections"] = val
+			}
+		}
+		for _, kv := range [][2]string{
+			{"cMaxReuseTimes", "c-max-reuse-times"},
+			{"hMaxRequestTimes", "h-max-request-times"},
+			{"hMaxReusableSecs", "h-max-reusable-secs"},
+		} {
+			if val, ok := xhttpRangeVal(xm[kv[0]]); ok {
+				reuse[kv[1]] = val
+			}
+		}
+		if ka, ok := xm["hKeepAlivePeriod"].(float64); ok && int64(ka) > 0 {
+			reuse["h-keep-alive-period"] = int64(ka)
+		}
+		if len(reuse) > 0 {
+			opts["reuse-settings"] = reuse
+		}
+	}
+}
+
 // smartRules: "smart" (default) sends mainland-China sites & CN CDNs DIRECT while routing
 // overseas / AI / developer / streaming traffic cleanly; "global" sends everything except LAN
 // through the proxy. ?rules=smart|global overrides the sub_rule_mode setting.
@@ -489,7 +580,9 @@ func buildAutoRelays(directNodes []subNode, relayGroup string) (asiaRelays []str
 			coveredServers[sn.RelayTargetServerID] = true
 		}
 		if !sn.IsRelay && sn.DialerProxy == "" && isAsiaRelayRegion(detectRegionKey(sn)) {
-			asiaRelays = append(asiaRelays, sn.Name)
+			if sn.Node == nil || (sn.Node.Settings.CertMode != "external" && sn.Node.Settings.Network != "xhttp") {
+				asiaRelays = append(asiaRelays, sn.Name)
+			}
 		}
 	}
 	if len(asiaRelays) == 0 {
@@ -506,7 +599,7 @@ func buildAutoRelays(directNodes []subNode, relayGroup string) (asiaRelays []str
 		if sn.IsRelay || sn.DialerProxy != "" || sn.Node == nil || !isRelayTargetRegion(detectRegionKey(sn)) {
 			continue
 		}
-		if strings.TrimSpace(sn.Node.Settings.Outbound) != "" || sn.Node.Settings.Network == "ws" {
+		if strings.TrimSpace(sn.Node.Settings.Outbound) != "" || sn.Node.Settings.Network == "ws" || sn.Node.Settings.Network == "xhttp" || sn.Node.Settings.CertMode == "external" {
 			continue
 		}
 		if sn.Node.ServerID > 0 && coveredServers[sn.Node.ServerID] {
@@ -747,7 +840,7 @@ func detectRegionKey(sn subNode) string {
 		return "US"
 	case strings.Contains(nm, "韩国") || strings.Contains(nm, "韓國") || strings.Contains(nm, "首尔") || strings.Contains(nm, "KR"):
 		return "KR"
-	case strings.Contains(nm, "瑞典") || strings.Contains(nm, "德国") || strings.Contains(nm, "德國") || strings.Contains(nm, "荷兰") || strings.Contains(nm, "荷蘭") || strings.Contains(nm, "英国") || strings.Contains(nm, "英國") || strings.Contains(nm, "法国") || strings.Contains(nm, "法國") || strings.Contains(nm, "欧洲") || strings.Contains(nm, "歐洲"):
+	case strings.Contains(nm, "瑞典") || strings.Contains(nm, "德国") || strings.Contains(nm, "德國") || strings.Contains(nm, "法兰克福") || strings.Contains(nm, "法蘭克福") || strings.Contains(nm, "荷兰") || strings.Contains(nm, "荷蘭") || strings.Contains(nm, "英国") || strings.Contains(nm, "英國") || strings.Contains(nm, "伦敦") || strings.Contains(nm, "倫敦") || strings.Contains(nm, "比利时") || strings.Contains(nm, "比利時") || strings.Contains(nm, "法国") || strings.Contains(nm, "法國") || strings.Contains(nm, "欧洲") || strings.Contains(nm, "歐洲"):
 		return "EU"
 	default:
 		return "OTHER"
@@ -775,7 +868,7 @@ func classifySubNodes(nodes []subNode) nodeCatalog {
 			if strings.EqualFold(strings.TrimSpace(sn.Node.Settings.Outbound), "warp") {
 				cat.WARP = append(cat.WARP, sn.Name)
 			}
-			if sn.Node.Settings.Network == "ws" && sn.Node.Settings.Security == "tls" {
+			if sn.Node.Settings.Network == "ws" && sn.Node.Settings.Security == "tls" && sn.Node.Settings.CertMode != "external" {
 				cat.CDN = append(cat.CDN, sn.Name)
 			}
 		}

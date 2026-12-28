@@ -23,7 +23,7 @@ func (s *Server) dashboardData() (map[string]any, error) {
 		return nil, err
 	}
 	nodes, _ := s.st.ListNodes()
-	var online, nodesOn, onlineUsers int
+	var online, standby, nodesOn, onlineUsers int
 	var rxRate, txRate uint64
 	for _, v := range servers {
 		if v.Online {
@@ -35,6 +35,8 @@ func (s *Server) dashboardData() (map[string]any, error) {
 			_ = json.Unmarshal(v.Status, &st)
 			rxRate += st.NetRxRate
 			txRate += st.NetTxRate
+		} else if v.Serverless && v.LastSeen > 0 {
+			standby++
 		}
 	}
 	sm := map[int64]bool{}
@@ -63,7 +65,7 @@ func (s *Server) dashboardData() (map[string]any, error) {
 		}
 	}
 	return map[string]any{
-		"servers_total": len(servers), "servers_online": online,
+		"servers_total": len(servers), "servers_online": online, "servers_standby": standby,
 		"nodes_total": len(nodes), "nodes_online": nodesOn, "online_users": onlineUsers,
 		"users_total": users, "users_active": active,
 		"today_up": todayUp.Int64, "today_down": todayDown.Int64, "month_up": monthUp.Int64, "month_down": monthDown.Int64,
@@ -567,7 +569,7 @@ func (s *Server) handleRunIPChecks(w http.ResponseWriter, r *http.Request, a *st
 	// the unlock column on the IP page comes from each server's own unlock test: refresh it as well
 	if list, err := s.st.ListServers(); err == nil {
 		for _, v := range list {
-			if v.Online {
+			if v.Online && !v.Serverless {
 				_, _ = s.st.QueueCommand(v.ID, "unlock_test", "")
 			}
 		}

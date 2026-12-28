@@ -240,4 +240,6 @@ CREATE TABLE idempotency (
 	`ALTER TABLE idempotency ADD COLUMN request TEXT NOT NULL DEFAULT '';`,
 	// 3: optional per-user connection password (trojan / hysteria2 / tuic / anytls); empty = use the UUID
 	`ALTER TABLE users ADD COLUMN password TEXT NOT NULL DEFAULT '';`,
+	// 4: serverless servers (e.g. Cloud Run) scale to zero when idle; suppress offline alerts and skip unsolicited unlock jobs
+	`ALTER TABLE servers ADD COLUMN serverless INTEGER NOT NULL DEFAULT 0;`,
 }

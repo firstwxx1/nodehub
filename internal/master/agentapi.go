@@ -62,7 +62,9 @@ func (s *Server) agentHeartbeat(w http.ResponseWriter, r *http.Request, srv *sto
 		s.bump()
 	}
 	if !wasOnline && srv.LastSeen > 0 {
-		s.emit("server.online", "info", fmt.Sprintf("服务器 %s 恢复在线", srv.Name), map[string]any{"server_id": srv.ID, "name": srv.Name})
+		if !srv.Serverless {
+			s.emit("server.online", "info", fmt.Sprintf("服务器 %s 恢复在线", srv.Name), map[string]any{"server_id": srv.ID, "name": srv.Name})
+		}
 	} else if !wasOnline {
 		s.emit("server.online", "info", fmt.Sprintf("服务器 %s 首次上线（%s）", srv.Name, hb.PublicIPv4), map[string]any{"server_id": srv.ID, "name": srv.Name})
 	}

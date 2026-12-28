@@ -1,7 +1,9 @@
 package master
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -22,6 +24,58 @@ var protocolCores = map[string][]string{
 	"hysteria2":   {"singbox", "script"},
 	"tuic":        {"singbox"},
 	"anytls":      {"singbox"},
+}
+
+type externalMuxRoute struct {
+	host string
+	kind string
+	path string
+}
+
+// externalMuxKey returns a normalized HTTP/gRPC route for nodes behind an externally terminated TLS
+// reverse proxy or serverless gateway (cert_mode == "external" && security == "tls"), allowing
+// distinct paths/services (e.g. XHTTP /xhttp and gRPC serviceName) to share port 443 safely.
+func externalMuxKey(n *store.Node) (externalMuxRoute, bool) {
+	if n.Settings.CertMode != "external" || n.Settings.Security != "tls" {
+		return externalMuxRoute{}, false
+	}
+	switch n.Protocol {
+	case "vless", "vmess", "trojan":
+	default:
+		return externalMuxRoute{}, false
+	}
+	host := strings.ToLower(strings.TrimSpace(n.Settings.Host))
+	if host == "" {
+		host = strings.ToLower(strings.TrimSpace(n.Settings.SNI))
+	}
+	switch n.Settings.Network {
+	case "ws", "xhttp", "httpupgrade":
+		p := strings.TrimSpace(n.Settings.Path)
+		if idx := strings.IndexByte(p, '?'); idx >= 0 {
+			p = p[:idx]
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		p = strings.TrimRight(p, "/")
+		if p == "" {
+			p = "/"
+		}
+		return externalMuxRoute{host: host, kind: "http", path: p}, true
+	case "grpc":
+		svc := strings.Trim(strings.TrimSpace(n.Settings.ServiceName), "/")
+		return externalMuxRoute{host: host, kind: "grpc", path: svc}, true
+	}
+	return externalMuxRoute{}, false
+}
+
+// externalMuxConflicts reports whether two externally TLS-terminated routes collide on the same port.
+// An empty host acts as a wildcard and therefore conflicts with any explicit host on the same path.
+func externalMuxConflicts(a, b externalMuxRoute) bool {
+	if a.kind != b.kind || a.path != b.path {
+		return false
+	}
+	return a.host == "" || b.host == "" || a.host == b.host
 }
 
 // normalizeNode validates a node and fills in generated secrets and defaults.
@@ -47,24 +101,9 @@ func (s *Server) normalizeNode(n *store.Node) error {
 	if n.Port < 1 || n.Port > 65535 {
 		return fmt.Errorf("端口必须在 1-65535 之间")
 	}
-	if _, err := s.st.GetServer(n.ServerID); err != nil {
+	srv, err := s.st.GetServer(n.ServerID)
+	if err != nil {
 		return fmt.Errorf("服务器不存在")
-	}
-	// the same port number may be reused when the transports differ (e.g. VLESS on TCP 443 and Hysteria2 on UDP 443)
-	if others, _ := s.st.NodesByServer(n.ServerID); true {
-		mine := nodeTransports(n)
-		for _, o := range others {
-			if o.ID == n.ID || o.Port != n.Port {
-				continue
-			}
-			for _, t1 := range mine {
-				for _, t2 := range nodeTransports(o) {
-					if t1 == t2 {
-						return fmt.Errorf("该服务器上端口 %d/%s 已被节点「%s」占用", n.Port, t1, o.Name)
-					}
-				}
-			}
-		}
 	}
 	if n.Rate <= 0 {
 		n.Rate = 1
@@ -92,6 +131,29 @@ func (s *Server) normalizeNode(n *store.Node) error {
 		}
 		if st.Network == "xhttp" && n.Core != "xray" {
 			return fmt.Errorf("xhttp 传输只支持 xray 内核")
+		}
+		if st.Network == "xhttp" {
+			st.XHTTPMode = strings.ToLower(strings.TrimSpace(st.XHTTPMode))
+			switch st.XHTTPMode {
+			case "", "auto", "stream-one", "stream-up", "packet-up":
+			default:
+				return fmt.Errorf("不支持的 XHTTP 模式 %q（支持 auto / stream-one / stream-up / packet-up）", st.XHTTPMode)
+			}
+			st.XHTTPExtra = strings.TrimSpace(st.XHTTPExtra)
+			if st.XHTTPExtra != "" {
+				var obj map[string]any
+				if err := json.Unmarshal([]byte(st.XHTTPExtra), &obj); err != nil || obj == nil {
+					return fmt.Errorf("XHTTP Extra 必须是合法的 JSON 对象")
+				}
+				var buf bytes.Buffer
+				if err := json.Compact(&buf, []byte(st.XHTTPExtra)); err != nil {
+					return fmt.Errorf("XHTTP Extra JSON 格式错误: %v", err)
+				}
+				st.XHTTPExtra = buf.String()
+			}
+		} else {
+			st.XHTTPMode = ""
+			st.XHTTPExtra = ""
 		}
 		if n.Protocol == "trojan" && st.Security == "" {
 			st.Security = "tls"
@@ -149,8 +211,54 @@ func (s *Server) normalizeNode(n *store.Node) error {
 			st.Congestion = "bbr"
 		}
 	}
+	st.CertMode = strings.ToLower(strings.TrimSpace(st.CertMode))
+	if (n.Protocol == "vless" || n.Protocol == "vmess" || n.Protocol == "trojan") && st.Security != "tls" {
+		st.CertMode, st.CertFile, st.KeyFile, st.ACMEEmail = "", "", "", ""
+	}
 	if (st.Security == "tls" || n.Protocol == "hysteria2" || n.Protocol == "tuic" || n.Protocol == "anytls") && st.CertMode == "" {
 		st.CertMode = "self"
+	}
+	switch st.CertMode {
+	case "", "self", "file", "acme", "acme_dns", "external":
+	default:
+		return fmt.Errorf("不支持的证书模式 %q", st.CertMode)
+	}
+	if st.CertMode == "external" {
+		if (n.Protocol != "vless" && n.Protocol != "vmess" && n.Protocol != "trojan") || st.Security != "tls" {
+			return fmt.Errorf("外部托管 TLS 证书仅支持开启 TLS 的 VLESS / VMess / Trojan 节点")
+		}
+		if st.SNI == "" {
+			cand := strings.TrimSpace(n.Address)
+			if cand == "" && srv != nil {
+				cand = strings.TrimSpace(srv.Host)
+			}
+			if cand != "" && net.ParseIP(cand) == nil && strings.Contains(cand, ".") {
+				st.SNI = cand
+			}
+		}
+	}
+	// the same port number may be reused when the transports differ (e.g. VLESS on TCP 443 and
+	// Hysteria2 on UDP 443), or when external TLS reverse-proxied nodes multiplex distinct HTTP/gRPC routes
+	if others, _ := s.st.NodesByServer(n.ServerID); true {
+		mine := nodeTransports(n)
+		myMux, myIsMux := externalMuxKey(n)
+		for _, o := range others {
+			if o.ID == n.ID || o.Port != n.Port {
+				continue
+			}
+			if myIsMux {
+				if otherMux, otherIsMux := externalMuxKey(o); otherIsMux && !externalMuxConflicts(myMux, otherMux) {
+					continue
+				}
+			}
+			for _, t1 := range mine {
+				for _, t2 := range nodeTransports(o) {
+					if t1 == t2 {
+						return fmt.Errorf("该服务器上端口 %d/%s 已被节点「%s」占用", n.Port, t1, o.Name)
+					}
+				}
+			}
+		}
 	}
 	st.ACMEDNSProvider, st.ACMEDNSToken = "", "" // injected from settings when the agent config is built
 	if st.CertMode == "acme" || st.CertMode == "acme_dns" {
@@ -224,12 +332,14 @@ func (s *Server) normalizeNode(n *store.Node) error {
 
 type nodeView struct {
 	*store.Node
-	ServerName   string         `json:"server_name"`
-	ServerOnline bool           `json:"server_online"`
-	ConnectAddr  string         `json:"connect_addr"`
-	UserCount    int            `json:"user_count"`
-	IPCheck      *store.IPCheck `json:"ip_check"`
-	PanelName    string         `json:"panel_name,omitempty"`
+	ServerName       string         `json:"server_name"`
+	ServerOnline     bool           `json:"server_online"`
+	ServerServerless bool           `json:"server_serverless,omitempty"`
+	ServerLastSeen   int64          `json:"server_last_seen,omitempty"`
+	ConnectAddr      string         `json:"connect_addr"`
+	UserCount        int            `json:"user_count"`
+	IPCheck          *store.IPCheck `json:"ip_check"`
+	PanelName        string         `json:"panel_name,omitempty"`
 }
 
 func (s *Server) connectAddr(n *store.Node, srv *store.Server) string {
@@ -266,7 +376,7 @@ func (s *Server) nodeViews() ([]nodeView, error) {
 	for _, n := range nodes {
 		v := nodeView{Node: n, IPCheck: checks[n.ID]}
 		if srv := sm[n.ServerID]; srv != nil {
-			v.ServerName, v.ServerOnline = srv.Name, srv.Online
+			v.ServerName, v.ServerOnline, v.ServerServerless, v.ServerLastSeen = srv.Name, srv.Online, srv.Serverless, srv.LastSeen
 			v.ConnectAddr = s.connectAddr(n, srv)
 		}
 		if n.Source == "panel" {
@@ -428,8 +538,58 @@ func (s *Server) handleCopyNode(w http.ResponseWriter, r *http.Request, a *store
 	if req.Port > 0 {
 		c.Port = req.Port
 	}
-	for s.st.PortInUse(c.ServerID, c.Port, 0) && c.Port < 65535 {
-		c.Port++
+	if _, isExtMux := externalMuxKey(&c); isExtMux {
+		// Keep external TLS gateway port (e.g. 443) and pick a non-colliding Path / ServiceName.
+		others, _ := s.st.NodesByServer(c.ServerID)
+		collides := func(cand *store.Node) bool {
+			r, ok := externalMuxKey(cand)
+			if !ok {
+				return false
+			}
+			for _, o := range others {
+				if o.Port != cand.Port {
+					continue
+				}
+				if or, ok2 := externalMuxKey(o); ok2 && externalMuxConflicts(r, or) {
+					return true
+				}
+			}
+			return false
+		}
+		if collides(&c) {
+			if c.Settings.Network == "grpc" {
+				base := strings.Trim(strings.TrimSpace(c.Settings.ServiceName), "/")
+				if base == "" {
+					base = "grpc"
+				}
+				for i := 2; i < 1000; i++ {
+					c.Settings.ServiceName = fmt.Sprintf("%s-%d", base, i)
+					if !collides(&c) {
+						break
+					}
+				}
+			} else {
+				base := strings.TrimRight(strings.TrimSpace(c.Settings.Path), "/")
+				if idx := strings.IndexByte(base, '?'); idx >= 0 {
+					base = strings.TrimRight(base[:idx], "/")
+				}
+				if base == "" {
+					base = "/node"
+				} else if !strings.HasPrefix(base, "/") {
+					base = "/" + base
+				}
+				for i := 2; i < 1000; i++ {
+					c.Settings.Path = fmt.Sprintf("%s-%d", base, i)
+					if !collides(&c) {
+						break
+					}
+				}
+			}
+		}
+	} else {
+		for s.st.PortInUse(c.ServerID, c.Port, 0) && c.Port < 65535 {
+			c.Port++
+		}
 	}
 	// fresh secrets for the copy
 	c.Settings.RealityPrivateKey, c.Settings.RealityPublicKey, c.Settings.RealityShortID = "", "", ""

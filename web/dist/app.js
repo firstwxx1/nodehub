@@ -305,9 +305,12 @@ PAGES.dashboard = async (el) => {
     const [d, pts] = await Promise.all([api('GET', '/api/dashboard'), api('GET', '/api/traffic?days=14')]);
     const maxN = Math.max(1, ...d.top_nodes.map((x) => x.up + x.down));
     const maxU = Math.max(1, ...d.top_users.map((x) => x.up + x.down));
+    const standby = d.servers_standby || 0;
+    const offline = Math.max(0, d.servers_total - d.servers_online - standby);
+    const srvSub = [offline ? `<span class="bad-t">${offline} 台离线</span>` : '', standby ? `<span class="muted">${standby} 台休眠待命</span>` : ''].filter(Boolean).join(' · ') || '全部在线';
     el.innerHTML = topbar('概览', `运行 ${fmtUptime(d.uptime)} · 每 10 秒自动刷新`) + `
     <div class="grid g4">
-      <div class="card stat"><div class="k">服务器在线</div><div class="v">${d.servers_online}<span class="faint" style="font-size:15px"> / ${d.servers_total}</span></div><div class="s">${d.servers_total - d.servers_online ? `<span class="bad-t">${d.servers_total - d.servers_online} 台离线</span>` : '全部在线'}</div></div>
+      <div class="card stat"><div class="k">服务器在线</div><div class="v">${d.servers_online}<span class="faint" style="font-size:15px"> / ${d.servers_total}</span></div><div class="s">${srvSub}</div></div>
       <div class="card stat"><div class="k">节点运行</div><div class="v">${d.nodes_online}<span class="faint" style="font-size:15px"> / ${d.nodes_total}</span></div><div class="s">在线连接 ${d.online_users}</div></div>
       <div class="card stat"><div class="k">今日流量</div><div class="v">${fmtBytes(d.today_up + d.today_down)}</div><div class="s">本月 ${fmtBytes(d.month_up + d.month_down)}</div></div>
       <div class="card stat"><div class="k">实时带宽</div><div class="v" style="font-size:19px">↓ ${fmtRate(d.rx_rate)}</div><div class="s">↑ ${fmtRate(d.tx_rate)}</div></div>
@@ -351,12 +354,28 @@ function serverForm(v = {}) {
     ${inp('月流量额度 (GB)', 'traffic_limit_gb', v.traffic_limit ? (v.traffic_limit / 1073741824).toFixed(0) : '', { dtype: 'float', type: 'number', ph: '0 = 不限' })}
     ${inp('流量重置日', 'traffic_reset_day', v.traffic_reset_day || 1, { dtype: 'int', type: 'number', hint: '每月几号重置 VPS 流量统计 (1-28)' })}
     ${inp('备注', 'note', v.note, { full: true })}
+    ${inp('', 'serverless', v.serverless ?? false, { type: 'checkbox', hint: 'Serverless / Cloud Run 模式（空闲缩容到 0 时显示休眠待命，不触发离线告警）', full: true })}
     ${inp('', 'enabled', v.enabled ?? true, { type: 'checkbox', hint: '启用（关闭后该服务器上的所有节点停止服务）', full: true })}
   </div>`;
 }
 const serverPayload = (f) => { f.traffic_limit = Math.round((f.traffic_limit_gb || 0) * 1073741824); delete f.traffic_limit_gb; return f; };
 
 function showInstall(res) {
+  if (res.server && res.server.serverless) {
+    const masterUrl = res.master_url || location.origin;
+    const envBlock = `NODEHUB_MASTER=${masterUrl}\nNODEHUB_TOKEN=${res.token}`;
+    modal('Cloud Run / Serverless 接入凭据', `<p style="margin-top:0">将以下环境变量配置到 Cloud Run 服务（或写入 <code>--env-vars-file</code>），容器冷启动时会自动向 NodeHub 拉取最新用户并上报流量：</p>
+      <div class="codebox" id="crEnv">${esc(envBlock)}</div>
+      <div class="btns mt">
+        <button type="button" class="btn primary" id="copyCrEnv">${icon('copy')}复制环境变量</button>
+        <button type="button" class="btn" id="copyCrTok">${icon('copy')}仅复制 Token</button>
+      </div>
+      <div class="note mt">令牌只显示这一次。丢失后可在服务器菜单里「重置令牌」并更新 Cloud Run 的 <code>NODEHUB_TOKEN</code>。<br>下一步：在「节点 → 高级节点」新建节点，点「⚡ 一键填入 Cloud Run VLESS-XHTTP 推荐配置」即可。</div>
+      <details class="mt"><summary class="muted" style="cursor:pointer;font-size:12.5px">查看传统 VPS 安装命令</summary><div class="codebox mt">${esc(res.install_command)}</div></details>`, { cancelText: '完成' });
+    $('#copyCrEnv').onclick = () => copy(envBlock);
+    $('#copyCrTok').onclick = () => copy(res.token);
+    return;
+  }
   modal('安装 Agent', `<p style="margin-top:0">在 VPS 上以 root 运行以下命令，Agent 会自动安装 Xray 与 sing-box 并连接到面板：</p>
     <div class="codebox" id="ic">${esc(res.install_command)}</div>
     <div class="btns mt"><button class="btn primary" id="copyIc">${icon('copy')}复制命令</button></div>
@@ -539,7 +558,8 @@ PAGES.servers = async (el) => {
   const load = async () => {
     const list = await api('GET', '/api/servers');
     srvList = list;
-    const head = topbar('服务器', `${list.filter((s) => s.online).length} / ${list.length} 在线`, `<button class="btn" data-act="dualCmd">⚡ 新机一键四协议全栈</button><button class="btn primary" data-act="add">${icon('plus')}添加服务器</button>`);
+    const standby = list.filter((s) => !s.online && s.serverless && s.last_seen).length;
+    const head = topbar('服务器', `${list.filter((s) => s.online).length} / ${list.length} 在线${standby ? `（${standby} 休眠待命）` : ''}`, `<button class="btn" data-act="dualCmd">⚡ 新机一键四协议全栈</button><button class="btn primary" data-act="add">${icon('plus')}添加服务器</button>`);
     if (!list.length) { el.innerHTML = head + `<div class="card empty">还没有服务器。点击右上角「添加服务器」，在 VPS 上运行一条安装命令即可接入。</div>`; return; }
     el.innerHTML = head + `<div class="card tbl-wrap"><table class="tbl"><thead><tr><th>服务器</th><th>状态</th><th>CPU</th><th>内存</th><th>磁盘</th><th>网速</th><th>本期流量</th><th>到期</th><th>Agent / 配置</th><th></th></tr></thead><tbody>
     ${list.map((s) => {
@@ -548,9 +568,11 @@ PAGES.servers = async (el) => {
       const used = s.month_rx + s.month_tx;
       const days = s.expire_at ? Math.ceil((s.expire_at - Date.now() / 1000) / 86400) : null;
       const cfgOk = !s.apply_error;
+      const statusDot = s.online ? 'on' : s.serverless && s.last_seen ? 'idle' : s.last_seen ? 'off' : '';
+      const statusText = s.online ? '在线' : s.serverless && s.last_seen ? '休眠待命' : s.last_seen ? '离线' : '未接入';
       return `<tr data-id="${s.id}">
-        <td><div class="cell-2"><b>${flag(s.region)} ${esc(s.name)}</b><small class="mono">${esc(s.public_ipv4 || s.host || '—')}</small><small>${esc(st.os || '')}${st.cpu_cores ? ' · ' + st.cpu_cores + ' 核' : ''}</small></div></td>
-        <td><div class="cell-2"><span class="row"><span class="dot ${s.online ? 'on' : s.last_seen ? 'off' : ''}"></span>${s.online ? '在线' : s.last_seen ? '离线' : '未接入'}</span><small>${s.online ? '运行 ' + fmtUptime(st.uptime) : ago(s.last_seen)}</small></div></td>
+        <td><div class="cell-2"><b>${flag(s.region)} ${esc(s.name)}${s.serverless ? ' <span class="pill info" style="font-size:11px;padding:0 6px">Serverless</span>' : ''}</b><small class="mono">${esc(s.public_ipv4 || s.host || '—')}</small><small>${esc(st.os || '')}${st.cpu_cores ? ' · ' + st.cpu_cores + ' 核' : ''}</small></div></td>
+        <td><div class="cell-2"><span class="row"><span class="dot ${statusDot}"></span>${statusText}</span><small>${s.online ? '运行 ' + fmtUptime(st.uptime) : ago(s.last_seen)}</small></div></td>
         <td>${s.online ? meter(st.cpu_usage || 0, 100, (st.cpu_usage || 0).toFixed(0) + '% · 负载 ' + (st.load1 || 0).toFixed(2)) : '—'}</td>
         <td>${s.online ? meter(st.mem_used, st.mem_total, fmtBytes(st.mem_used, 1) + ' / ' + fmtBytes(st.mem_total, 1)) : '—'}</td>
         <td>${s.online ? meter(st.disk_used, st.disk_total, fmtBytes(st.disk_used, 1) + ' / ' + fmtBytes(st.disk_total, 1) + ' · ' + Math.round(st.disk_used / Math.max(1, st.disk_total) * 100) + '%') : '—'}</td>
@@ -573,7 +595,7 @@ PAGES.servers = async (el) => {
       const { server } = await api('GET', '/api/servers/' + id);
       modal('编辑服务器', serverForm(server), { ok: async (m) => { await api('PUT', '/api/servers/' + id, serverPayload(readForm(m))); toast('已保存'); load(); } });
     },
-    token: (id) => confirmBox('重置后旧令牌立即失效，需要在 VPS 上用新命令重新安装（或修改 /etc/nodehub/agent.json）。继续？', async () => { showInstall(await api('POST', `/api/servers/${id}/token`)); }),
+    token: (id) => confirmBox('重置后旧令牌立即失效，VPS 需更新 /etc/nodehub/agent.json，Cloud Run 需更新 NODEHUB_TOKEN。继续？', async () => { showInstall(await api('POST', `/api/servers/${id}/token`)); }),
     'cmd:restart_core': cmd('restart_core'), 'cmd:reload': cmd('reload'), 'cmd:unlock_test': cmd('unlock_test'), 'cmd:upgrade_agent': cmd('upgrade_agent'),
     cmdAll: async () => { await api('POST', '/api/servers/0/command', { type: 'unlock_test' }); toast('已向全部服务器下发解锁检测'); },
     resetTraffic: (id) => confirmBox('将本期流量统计清零？', async () => { await api('POST', `/api/servers/${id}/reset-traffic`); load(); }),
@@ -601,12 +623,13 @@ const SS_CIPHERS = ['2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-
 const protoLabel = (n) => {
   const s = n.settings || {};
   const parts = [n.protocol];
-  if (['vless', 'vmess', 'trojan'].includes(n.protocol)) { parts.push(s.network || 'tcp'); if (s.security && s.security !== 'none') parts.push(s.security); }
+  if (['vless', 'vmess', 'trojan'].includes(n.protocol)) { parts.push(s.network || 'tcp'); if (s.network === 'xhttp' && s.xhttp_mode) parts.push(s.xhttp_mode); if (s.security && s.security !== 'none') parts.push(s.security); }
   if (n.protocol === 'shadowsocks') parts.push((s.cipher || '').replace('2022-blake3-', '2022-'));
   if (s.hop_ports) parts.push('跳跃 ' + s.hop_ports);
   if (s.outbound === 'warp') parts.push('WARP');
   if (s.cert_mode === 'acme_dns') parts.push('CF-DNS');
   else if (s.cert_mode === 'acme') parts.push('ACME');
+  else if (s.cert_mode === 'external') parts.push('外部TLS');
   return parts.join(' · ');
 };
 
@@ -628,11 +651,14 @@ function nodeForm(n, servers, panels) {
     ${inp('前置中转代理', 'settings.dialer_proxy', s.dialer_proxy, { ph: '可选，例如 🌏 亚洲中转 或亚洲节点名', hint: '写入 Clash dialer-proxy / sing-box detour / Surge underlying-proxy', full: true })}
 
     <h4 data-when="proto:vless,vmess,trojan">传输与安全</h4>
+    <div class="full" data-when="proto:vless"><button type="button" class="btn sm" id="fillCloudRunBtn">⚡ 一键填入 Cloud Run VLESS-XHTTP 推荐配置</button></div>
     ${inp('传输方式', 'settings.network', s.network || 'tcp', { opts: [['tcp', 'TCP (RAW)'], ['ws', 'WebSocket'], ['grpc', 'gRPC'], ['xhttp', 'XHTTP（仅 Xray）'], ['httpupgrade', 'HTTPUpgrade']], when: 'proto:vless,vmess,trojan' })}
     ${inp('安全', 'settings.security', s.security || 'none', { opts: [['none', '无'], ['tls', 'TLS'], ['reality', 'REALITY']], when: 'proto:vless,vmess,trojan' })}
     ${inp('Flow', 'settings.flow', s.flow || '', { opts: [['', '无'], ['xtls-rprx-vision', 'xtls-rprx-vision']], when: 'proto:vless;net:tcp;sec:tls,reality' })}
     ${inp('路径 Path', 'settings.path', s.path, { ph: '/', when: 'proto:vless,vmess,trojan;net:ws,xhttp,httpupgrade' })}
     ${inp('Host', 'settings.host', s.host, { when: 'proto:vless,vmess,trojan;net:ws,xhttp,httpupgrade' })}
+    ${inp('XHTTP 模式', 'settings.xhttp_mode', s.xhttp_mode || '', { opts: [['', '默认 (auto)'], ['auto', 'auto'], ['stream-one', 'stream-one（Cloud Run H2C 推荐）'], ['stream-up', 'stream-up'], ['packet-up', 'packet-up']], when: 'proto:vless,vmess,trojan;net:xhttp' })}
+    ${inp('XHTTP Extra (JSON)', 'settings.xhttp_extra', s.xhttp_extra || '', { ph: '{"xmux":{"maxConcurrency":"8-16","maxConnections":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000"}}', hint: '写入 vless:// extra，并自动映射为 Clash Meta reuse-settings', when: 'proto:vless,vmess,trojan;net:xhttp', full: true })}
     ${inp('gRPC ServiceName', 'settings.service_name', s.service_name, { when: 'proto:vless,vmess,trojan;net:grpc' })}
 
     ${inp('REALITY 目标 (dest)', 'settings.reality_dest', s.reality_dest || 'www.cloudflare.com:443', { when: 'sec:reality;proto:vless,trojan', hint: '被借用证书的网站，需支持 TLS1.3 + H2。<b>不要用 www.microsoft.com</b>（在 AWS 上握手失败，连接会被断开），推荐 www.cloudflare.com 或 www.apple.com' })}
@@ -643,7 +669,7 @@ function nodeForm(n, servers, panels) {
 
     ${inp('SNI', 'settings.sni', s.sni, { when: 'tlsish', ph: 'hy2/tuic 默认 www.bing.com' })}
     ${inp('ALPN', 'settings.alpn', s.alpn, { when: 'tlsish', ph: '逗号分隔，留空用默认' })}
-    ${inp('证书', 'settings.cert_mode', s.cert_mode || 'self', { opts: [['self', '自签证书（客户端需允许不安全）'], ['acme_dns', 'ACME · DNS 验证（Cloudflare，推荐，不占端口，仅 sing-box）'], ['acme', 'ACME · HTTP 验证（需 80 端口空闲，仅 sing-box）'], ['file', '使用服务器上的证书文件']], when: 'tlsish' })}
+    ${inp('证书', 'settings.cert_mode', s.cert_mode || 'self', { opts: [['self', '自签证书（客户端需允许不安全）'], ['external', '外部托管 TLS（Cloud Run / 反代终止 TLS，客户端正常校验）'], ['acme_dns', 'ACME · DNS 验证（Cloudflare，推荐，不占端口，仅 sing-box）'], ['acme', 'ACME · HTTP 验证（需 80 端口空闲，仅 sing-box）'], ['file', '使用服务器上的证书文件']], when: 'tlsish' })}
     ${inp('ACME 邮箱', 'settings.acme_email', s.acme_email, { when: 'tlsish;cert:acme,acme_dns', hint: '<span id="acmeHint">SNI 填你的域名。DNS 验证需先在「设置 → 证书」填 Cloudflare 令牌；HTTP 验证需要 80 端口空闲且域名解析到本机。</span>' })}
     ${inp('证书路径', 'settings.cert_file', s.cert_file, { when: 'tlsish;cert:file', ph: '/etc/ssl/xxx/fullchain.pem' })}
     ${inp('私钥路径', 'settings.key_file', s.key_file, { when: 'tlsish;cert:file', ph: '/etc/ssl/xxx/privkey.pem' })}
@@ -684,13 +710,19 @@ function nodeTransports(proto) {
   return proto === 'hysteria2' || proto === 'tuic' ? 'udp' : proto === 'shadowsocks' ? 'tcp,udp' : 'tcp';
 }
 
-function wireNodeForm(m, nodeId, isNew) {
+function wireNodeForm(m, nodeId, isNew, servers = []) {
   const f = $('#nodeForm', m);
   const val = (k) => ($(`[name="${k}"]`, f) || {}).value;
+  const setVal = (k, v) => { const el = $(`[name="${k}"]`, f); if (el) el.value = v; };
   let portTimer;
   const checkPort = async (autofill) => {
     const sid = val('server_id'), box = $('#portHint', f), ah = $('#acmeHint', f);
     if (!sid || !box) return;
+    if (val('settings.cert_mode') === 'external') {
+      box.textContent = '✓ 外部托管 TLS 端口（支持按 Path 复用 443）';
+      box.style.color = 'var(--ok, #2f855a)';
+      return;
+    }
     try {
       const portEl = $('[name=port]', f);
       const want = autofill ? 0 : Number(portEl.value) || 0;
@@ -730,7 +762,38 @@ function wireNodeForm(m, nodeId, isNew) {
     });
     const netSel = $('[name="settings.network"]', f);
     [...netSel.options].forEach((o) => { o.disabled = o.value === 'xhttp' && effCore === 'singbox'; });
+    const certSel = $('[name="settings.cert_mode"]', f);
+    if (certSel) {
+      const canExt = ['vless', 'vmess', 'trojan'].includes(proto);
+      [...certSel.options].forEach((o) => { if (o.value === 'external') o.disabled = !canExt; });
+      if (!canExt && certSel.value === 'external') certSel.value = 'self';
+    }
   };
+  const crBtn = $('#fillCloudRunBtn', f);
+  if (crBtn) {
+    crBtn.onclick = () => {
+      if (!isNew && !confirm('确定用 Cloud Run VLESS-XHTTP 推荐配置覆盖当前节点参数？')) return;
+      const sv = servers.find((x) => String(x.id) === String(val('server_id')));
+      const isDomain = (d) => Boolean(d && d.includes('.') && !/^\d+(\.\d+){3}$/.test(d) && !d.includes(':'));
+      setVal('protocol', 'vless');
+      setVal('core', 'xray');
+      setVal('port', '443');
+      setVal('settings.network', 'xhttp');
+      setVal('settings.security', 'tls');
+      setVal('settings.cert_mode', 'external');
+      setVal('settings.alpn', 'h2');
+      setVal('settings.xhttp_mode', 'stream-one');
+      setVal('settings.xhttp_extra', '{"xmux":{"maxConcurrency":"8-16","maxConnections":0,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000"}}');
+      setVal('settings.host', '');
+      if (!val('settings.path')) setVal('settings.path', '/xhttp');
+      const dom = val('address') || (sv && sv.host) || '';
+      if (isDomain(dom)) setVal('settings.sni', dom);
+      else if (!isNew) setVal('settings.sni', '');
+      apply();
+      checkPort(false);
+      toast('已填入 Cloud Run VLESS-XHTTP 推荐配置');
+    };
+  }
   f.addEventListener('change', apply);
   apply();
 }
@@ -849,7 +912,7 @@ PAGES.nodes = async (el) => {
       `<div class="card tbl-wrap"><table class="tbl"><thead><tr><th>节点</th><th>服务器</th><th>协议</th><th>地址</th><th>用户</th><th>在线</th><th>累计流量</th><th>IP 质量</th><th>状态</th><th></th></tr></thead><tbody>
       ${rows.map((n) => `<tr data-id="${n.id}">
         <td><div class="cell-2"><b>${esc(n.name)}</b><small>${n.source === 'panel' ? `面板 · ${esc(n.panel_name || '')} #${n.panel_node_id}` : `本地${n.groups ? ' · ' + esc(n.groups) : ''}${n.rate !== 1 ? ' · ×' + n.rate : ''}`}</small></div></td>
-        <td><span class="row"><span class="dot ${n.server_online ? 'on' : 'off'}"></span>${esc(n.server_name)}</span></td>
+        <td><span class="row"><span class="dot ${n.server_online ? 'on' : n.server_serverless ? (n.server_last_seen ? 'idle' : '') : 'off'}"></span>${esc(n.server_name)}</span></td>
         <td><div class="cell-2"><span>${esc(protoLabel(n))}</span><small>${n.core === 'singbox' ? 'sing-box' : n.core === 'script' ? '原版脚本' : 'Xray'}</small></div></td>
         <td class="mono">${esc(n.connect_addr)}:${n.port}</td>
         <td class="num">${n.user_count}</td>
@@ -888,9 +951,9 @@ PAGES.nodes = async (el) => {
     addAdv: () => {
       if (!servers.length) return toast('请先添加服务器', true);
       const m = modal('添加节点（NodeHub 内核：Xray / sing-box）', nodeForm({ server_id: servers[0].id }, servers, panels), { ok: save(null), wide: true, okText: '创建' });
-      wireNodeForm(m.el, 0, true);
+      wireNodeForm(m.el, 0, true, servers);
     },
-    edit: async (id) => { const n = await api('GET', '/api/nodes/' + id); if (n.core === 'script') return scriptEdit(n, load); const m = modal('编辑节点', nodeForm(n, servers, panels), { ok: save(id), wide: true }); wireNodeForm(m.el, id, false); },
+    edit: async (id) => { const n = await api('GET', '/api/nodes/' + id); if (n.core === 'script') return scriptEdit(n, load); const m = modal('编辑节点', nodeForm(n, servers, panels), { ok: save(id), wide: true }); wireNodeForm(m.el, id, false, servers); },
     info: (id) => shareModal(find(id)),
     toggle: async (id) => { await api('POST', `/api/nodes/${id}/toggle`); load(); },
     copyNode: async (id) => { const r = await api('POST', `/api/nodes/${id}/copy`, {}); toast(`已复制为「${r.name}」（端口 ${r.port}，默认停用）`); load(); },

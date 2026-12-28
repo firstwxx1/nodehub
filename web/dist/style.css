@@ -105,6 +105,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .score.hi { color: var(--danger); border-color: var(--danger-line); }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--faint); flex: none; }
 .dot.on { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.dot.idle { background: var(--info); box-shadow: 0 0 0 3px var(--info-soft); }
 .dot.off { background: var(--danger); }
 .tabs { display: inline-flex; gap: 2px; padding: 3px; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; flex-wrap: wrap; }
 .tabs button { border: 0; background: none; padding: 5px 11px; border-radius: 7px; cursor: pointer; color: var(--muted); font-size: 13px; }

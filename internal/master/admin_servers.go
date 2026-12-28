@@ -67,7 +67,7 @@ func (s *Server) handleCreateServer(w http.ResponseWriter, r *http.Request, a *s
 	}
 	s.audit(r, a, "server.create", fmt.Sprint(id), v.Name)
 	srv, _ := s.st.GetServer(id)
-	ok(w, map[string]any{"server": srv, "token": token, "install_command": s.installCommand(r, token)})
+	ok(w, map[string]any{"server": srv, "token": token, "master_url": s.publicURL(r), "install_command": s.installCommand(r, token)})
 }
 
 func (s *Server) handleUpdateServer(w http.ResponseWriter, r *http.Request, a *store.Admin) {
@@ -112,7 +112,8 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request, a *s
 
 func (s *Server) handleResetServerToken(w http.ResponseWriter, r *http.Request, a *store.Admin) {
 	id := pathID(r)
-	if _, err := s.st.GetServer(id); err != nil {
+	srv, err := s.st.GetServer(id)
+	if err != nil {
 		notFoundOr500(w, err)
 		return
 	}
@@ -122,7 +123,7 @@ func (s *Server) handleResetServerToken(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	s.audit(r, a, "server.token_reset", fmt.Sprint(id), "")
-	ok(w, map[string]any{"token": token, "install_command": s.installCommand(r, token)})
+	ok(w, map[string]any{"server": srv, "token": token, "master_url": s.publicURL(r), "install_command": s.installCommand(r, token)})
 }
 
 var allowedCommands = map[string]bool{"restart_core": true, "reload": true, "unlock_test": true, "upgrade_agent": true, "tune_hy2": true}
@@ -142,6 +143,9 @@ func (s *Server) handleServerCommand(w http.ResponseWriter, r *http.Request, a *
 		ids = nil
 		list, _ := s.st.ListServers()
 		for _, v := range list {
+			if req.Type == "unlock_test" && v.Serverless {
+				continue
+			}
 			ids = append(ids, v.ID)
 		}
 	}

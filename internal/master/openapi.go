@@ -237,6 +237,7 @@ type openNode struct {
 	Rate        float64         `json:"rate"`
 	Enabled     bool            `json:"enabled"`
 	Online      bool            `json:"online"`
+	Serverless  bool            `json:"serverless,omitempty"`
 	OnlineUsers int             `json:"online_users"`
 	Load        float64         `json:"load"`
 	CPU         float64         `json:"cpu"`
@@ -297,7 +298,7 @@ func (s *Server) openNodes() ([]openNode, error) {
 	for _, v := range vs {
 		o := openNode{ID: v.ID, Name: v.Name, Protocol: v.Protocol, Network: v.Settings.Network, Security: v.Settings.Security,
 			Address: v.ConnectAddr, Port: v.Port, Groups: store.SplitTags(v.Groups), Rate: v.Rate, Enabled: v.Enabled,
-			Online: v.ServerOnline, OnlineUsers: v.OnlineUsers, UpTotal: v.UpTotal, DownTotal: v.DownTotal, Source: v.Source,
+			Online: v.ServerOnline, Serverless: v.ServerServerless, OnlineUsers: v.OnlineUsers, UpTotal: v.UpTotal, DownTotal: v.DownTotal, Source: v.Source,
 			IPQuality: ipQualityOf(v.IPCheck)}
 		if o.Groups == nil {
 			o.Groups = []string{}
@@ -354,18 +355,19 @@ func (s *Server) openListServers(w http.ResponseWriter, r *http.Request, k *stor
 		return
 	}
 	type srvOut struct {
-		ID       int64           `json:"id"`
-		Name     string          `json:"name"`
-		Region   string          `json:"region"`
-		Online   bool            `json:"online"`
-		LastSeen int64           `json:"last_seen"`
-		IPv4     string          `json:"ipv4"`
-		Nodes    int             `json:"nodes"`
-		Status   json.RawMessage `json:"status"`
+		ID         int64           `json:"id"`
+		Name       string          `json:"name"`
+		Region     string          `json:"region"`
+		Online     bool            `json:"online"`
+		Serverless bool            `json:"serverless,omitempty"`
+		LastSeen   int64           `json:"last_seen"`
+		IPv4       string          `json:"ipv4"`
+		Nodes      int             `json:"nodes"`
+		Status     json.RawMessage `json:"status"`
 	}
 	out := []srvOut{}
 	for _, v := range list {
-		out = append(out, srvOut{v.ID, v.Name, v.Region, v.Online, v.LastSeen, v.PublicIPv4, v.NodeCount, v.Status})
+		out = append(out, srvOut{v.ID, v.Name, v.Region, v.Online, v.Serverless, v.LastSeen, v.PublicIPv4, v.NodeCount, v.Status})
 	}
 	ok(w, map[string]any{"items": out, "total": len(out)})
 }

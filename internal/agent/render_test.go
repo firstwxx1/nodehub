@@ -245,6 +245,40 @@ func TestRenderServerRelays(t *testing.T) {
 	}
 }
 
+func TestExternalTLSNoCertOrBackendTLS(t *testing.T) {
+	u := []proto.NodeUser{{Key: "n1.u1", UUID: util.UUID()}}
+	xn := proto.NodeConfig{
+		ID: 1, Core: "xray", Protocol: "vless", Port: 8080, Users: u,
+		Settings: proto.NodeSettings{Network: "xhttp", Path: "/xhttp", Security: "tls", CertMode: "external", SNI: "node.run.app", ALPN: "h2", XHTTPMode: "stream-one"},
+	}
+	if NeedsCert(xn) {
+		t.Fatal("external TLS node must not require agent self-signed cert")
+	}
+	dir := t.TempDir()
+	xb, err := RenderXray([]proto.NodeConfig{xn}, RenderOptions{XrayAPIPort: 10085, CertDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsAll(string(xb), `"tlsSettings"`) {
+		t.Fatalf("external TLS xray inbound must omit backend tlsSettings:\n%s", xb)
+	}
+
+	sn := proto.NodeConfig{
+		ID: 2, Core: "singbox", Protocol: "vless", Port: 8081, Users: u,
+		Settings: proto.NodeSettings{Network: "ws", Path: "/ws", Security: "tls", CertMode: "external", SNI: "node.run.app"},
+	}
+	if NeedsCert(sn) {
+		t.Fatal("external TLS sing-box node must not require agent self-signed cert")
+	}
+	sb, err := RenderSingbox([]proto.NodeConfig{sn}, RenderOptions{SingboxAPIPort: 10086, CertDir: dir, ACMEDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsAll(string(sb), `"certificate_path"`) {
+		t.Fatalf("external TLS sing-box inbound must omit backend certificate_path:\n%s", sb)
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		found := false

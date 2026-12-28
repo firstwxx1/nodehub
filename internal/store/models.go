@@ -131,6 +131,7 @@ type Server struct {
 	TrafficResetDay int             `json:"traffic_reset_day"`
 	Note            string          `json:"note"`
 	Enabled         bool            `json:"enabled"`
+	Serverless      bool            `json:"serverless"`
 	LastSeen        int64           `json:"last_seen"`
 	Status          json.RawMessage `json:"status"`
 	PublicIPv4      string          `json:"public_ipv4"`
@@ -148,20 +149,20 @@ type Server struct {
 	NodeCount       int             `json:"node_count"`
 }
 
-const serverCols = `id,name,host,region,tags,provider,price,expire_at,traffic_limit,traffic_reset_day,note,enabled,last_seen,status_json,public_ipv4,public_ipv6,agent_version,applied_version,apply_error,month_rx,month_tx,last_rx_total,last_tx_total,unlock_json,online,created_at,
+const serverCols = `id,name,host,region,tags,provider,price,expire_at,traffic_limit,traffic_reset_day,note,enabled,serverless,last_seen,status_json,public_ipv4,public_ipv6,agent_version,applied_version,apply_error,month_rx,month_tx,last_rx_total,last_tx_total,unlock_json,online,created_at,
  (SELECT COUNT(*) FROM nodes n WHERE n.server_id=servers.id)`
 
 func scanServer(sc interface{ Scan(...any) error }) (*Server, error) {
 	v := &Server{}
-	var en, on int
+	var en, sl, on int
 	var st, ul string
-	err := sc.Scan(&v.ID, &v.Name, &v.Host, &v.Region, &v.Tags, &v.Provider, &v.Price, &v.ExpireAt, &v.TrafficLimit, &v.TrafficResetDay, &v.Note, &en,
+	err := sc.Scan(&v.ID, &v.Name, &v.Host, &v.Region, &v.Tags, &v.Provider, &v.Price, &v.ExpireAt, &v.TrafficLimit, &v.TrafficResetDay, &v.Note, &en, &sl,
 		&v.LastSeen, &st, &v.PublicIPv4, &v.PublicIPv6, &v.AgentVersion, &v.AppliedVersion, &v.ApplyError, &v.MonthRx, &v.MonthTx,
 		&v.LastRxTotal, &v.LastTxTotal, &ul, &on, &v.CreatedAt, &v.NodeCount)
 	if err != nil {
 		return nil, err
 	}
-	v.Enabled, v.Online = en == 1, on == 1
+	v.Enabled, v.Serverless, v.Online = en == 1, sl == 1, on == 1
 	v.Status = json.RawMessage(st)
 	if ul == "" {
 		ul = "null"
@@ -204,8 +205,8 @@ func (s *Store) ServerByToken(hash string) (*Server, error) {
 }
 
 func (s *Store) CreateServer(v *Server, tokenHash string) (int64, error) {
-	res, err := s.DB.Exec(`INSERT INTO servers(name,host,region,tags,provider,price,expire_at,traffic_limit,traffic_reset_day,note,token_hash,enabled,created_at)
-	 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.Name, v.Host, v.Region, v.Tags, v.Provider, v.Price, v.ExpireAt, v.TrafficLimit, v.TrafficResetDay, v.Note, tokenHash, b2i(v.Enabled), Now())
+	res, err := s.DB.Exec(`INSERT INTO servers(name,host,region,tags,provider,price,expire_at,traffic_limit,traffic_reset_day,note,token_hash,enabled,serverless,created_at)
+	 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, v.Name, v.Host, v.Region, v.Tags, v.Provider, v.Price, v.ExpireAt, v.TrafficLimit, v.TrafficResetDay, v.Note, tokenHash, b2i(v.Enabled), b2i(v.Serverless), Now())
 	if err != nil {
 		return 0, err
 	}
@@ -213,8 +214,8 @@ func (s *Store) CreateServer(v *Server, tokenHash string) (int64, error) {
 }
 
 func (s *Store) UpdateServer(v *Server) error {
-	_, err := s.DB.Exec(`UPDATE servers SET name=?,host=?,region=?,tags=?,provider=?,price=?,expire_at=?,traffic_limit=?,traffic_reset_day=?,note=?,enabled=? WHERE id=?`,
-		v.Name, v.Host, v.Region, v.Tags, v.Provider, v.Price, v.ExpireAt, v.TrafficLimit, v.TrafficResetDay, v.Note, b2i(v.Enabled), v.ID)
+	_, err := s.DB.Exec(`UPDATE servers SET name=?,host=?,region=?,tags=?,provider=?,price=?,expire_at=?,traffic_limit=?,traffic_reset_day=?,note=?,enabled=?,serverless=? WHERE id=?`,
+		v.Name, v.Host, v.Region, v.Tags, v.Provider, v.Price, v.ExpireAt, v.TrafficLimit, v.TrafficResetDay, v.Note, b2i(v.Enabled), b2i(v.Serverless), v.ID)
 	return err
 }
 

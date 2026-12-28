@@ -1,0 +1,23 @@
+构建并部署单容器 VLESS-XHTTP（端到端 h2c）<地区中文名>节点到 Cloud Run，并原生接入我的 NodeHub 主控（多用户同步 + 流量上报 + 无头模式）：
+- 服务名 / 区域 / 节点标识 / 数据目录：<service-name> / <gcp-region>（<地区中文名>）/ <REMARK> / /tmp/<prefix>-node-data
+
+【交互确认（先问我再部署）】
+先检查项目类型与可用区域：Starter Tier 若未锁定且不包含 <gcp-region>（<地区中文名>）先停下告知我；标准项目拟部署至 <gcp-region> 并提醒对应区域出站流量计费。随后在对话中向我确认（若支持交互提问工具请优先使用，不要用终端 read -p），等我回复后再创建资源并部署：
+1. 域名：填写要绑定的 .cloud.run 域名（前缀≥6位，避开 panel 等保留词），或直接选择默认 .run.app 域名；
+2. NodeHub 接入凭据：让我提供 NodeHub 主控地址 `NODEHUB_MASTER`（HTTPS）以及在该服务器勾选 Serverless 模式后生成的 `NODEHUB_TOKEN`（Bearer 令牌，仅通过部署环境变量或被 .gcloudignore 排除的本地 `--env-vars-file` 注入，绝不写入源码或打印到日志）。
+
+【环境与部署约束】
+Starter Tier 禁用绑卡、Secret Manager、gcloud services enable、改 IAM、Dockerfile/builds submit、firebase deploy、独立 Firebase/Firestore 资源及明文固定代理 UUID/密码环境变量（所有代理用户 UUID 均在运行时从 NodeHub 动态拉取）。部署使用 `--no-build --base-image=nodejs22 --run-upload`；`.gcloudignore` 保留 `bin/`（纯 Node.js 22 内置模块可零 npm 依赖，若有依赖则保留 `node_modules/`），排除 `Dockerfile`、`tests/`、`scripts/`、`data/`、`.env*`、`*env*.yaml`。
+
+【核心架构与调优】
+1. Node.js 22（纯内置模块，零重型依赖）+ Xray-core v26（`linux/amd64` + `geoip.dat`/`geosite.dat`）；启动 Xray 前务必在 Node 代码中主动执行 `fs.chmodSync(xrayBin, 0o755)`，防止 Windows 本机 `--run-upload` 丢失可执行权限导致 `EACCES`。
+2. Cloud Run 参数：`--use-http2`（8080 h2c）、`gen2`、`cpu=1000m`、`memory=512Mi`、`max-instances=1`、`concurrency=1000`、`timeout=3600`、`--no-cpu-boost`。环境变量：`NODE_ENV=production`、`OUTBOUND_STRATEGY=UseIPv4v6`、`BLOCK_PRIVATE_IP=1`、`BLOCK_BITTORRENT=1`、`BLOCK_QUIC=1`、`XRAY_LOG_LEVEL=warning`、`HEARTBEAT_SEC=15`、`NODEHUB_MASTER`、`NODEHUB_TOKEN`、`DATA_DIR=/tmp/<prefix>-node-data`。
+3. `server.js`：纯明文 HTTP/2（`http2.createServer`，`maxConcurrentStreams=1000`、`initialWindowSize=2MiB`）；入站 session `setTimeout(0)` 且入站与按上游端口维护的持久化上游 H2 接收窗口均设 `64MiB`（`client.setLocalWindowSize` 必须放进 `'connect'` 回调里），上游自动重连且 Xray 重载时重置；回环转发剥离 `x-forwarded-for`，`GET`/`HEAD` 设 `endStream:true` 不 `pipe(req)`；按 `lib/xray.js` 导出的路由表将命中的 XHTTP（`settings.path` 前缀）或可选 gRPC（`/<service_name>/` 前缀，端到端 h2c 原生兼容 sing-box；注意 Cloud Run `--use-http2` 不支持 WebSocket）请求转发至对应回环高端口；若冷启动首包到达时首次同步尚未完成，等待初始化 Promise（最多 5s）后再转发，避免首包 502；未命中代理路径返回普通伪装静态页或 404，`/healthz` 仅返回 `{"ok":true}`，不暴露独立管理面板与任何凭据/UUID。
+4. `lib/xray.js`（v26 语法）：仅处理 NodeHub 下发中 `core==="xray"`、`protocol==="vless"`、`settings.network` 为 `xhttp` 或 `grpc` 且 `users.length>0` 的节点；**务必忽略 `node.port`（443）**，为每个入站分配不冲突的本地回环高端口 `127.0.0.1:(18080 + index)` 并向 `server.js` 暴露路由映射；入站 tag 固定为 `n<node.id>`，`clients` 写入 `{id:u.uuid, email:u.key, level:0}`，`decryption:"none"`，`xhttpSettings:{path,mode:"auto"}` / `grpcSettings:{serviceName}`；启用 `api`（`127.0.0.1:10085`, `StatsService`）、`stats:{}` 与 `policy`（`statsUserUplink`/`statsUserDownlink`/`statsInboundUplink`/`statsInboundDownlink`）；拦截 `geoip:private`/bittorrent/`udp:443`；`direct` 用 `streamSettings.sockopt.domainStrategy`。若所有有效节点均无活跃用户，主动停止运行中的 Xray 子进程确保已停用/超额用户立刻断开。
+5. `lib/nodehub.js`（严格契合 NodeHub `/agent/v1/*` 线协议）：
+   - 冷启动立即拉取 `GET ${NODEHUB_MASTER}/agent/v1/config`（`Authorization: Bearer ${NODEHUB_TOKEN}`），渲染配置并按配置内容 SHA-256 去重启动 Xray（避免首条心跳带 `agent_version` 导致重复重启），同时发送首次 `POST /agent/v1/heartbeat`（携带 `agent_version:"cloudrun-1.0.0"`、`hostname`/`os`/`arch`、`cpu_cores`/`mem_total`/`mem_used`/`uptime` **一律 `Math.floor` 取整避免浮点导致 Go `uint64` 400**、容器实测出口 IPv4 `public_ipv4`、`core_versions:{xray}`、`core_running:{xray}`、`config_version`、`apply_error`）。
+   - 活跃期间每 `HEARTBEAT_SEC` 秒发送心跳，收到新 `config_version` 时先采集并缓存待上报流量，再拉取配置热重载 Xray（重置上游 H2 连接）；收到 `restart_core`/`reload` 命令执行后立即触发一次 `POST /agent/v1/report` 回传 `results`。
+   - 流量采集与上报：按心跳返回的 `report_every` 周期（默认 60s）、每次 Xray 热重载/停止前，以及**收到 `SIGTERM` 缩容信号时（Cloud Run 10 秒优雅退出窗口内）**，调用 `bin/xray api statsquery --server=127.0.0.1:10085 -reset`，将 protobuf JSON 中字符串形式的 `value` 显式用 `Number(stat.value || 0)` 转为整数，仅匹配 `user>>>n(\d+)\.([up]\d+)>>>traffic>>>(uplink|downlink)` 与 `inbound>>>n(\d+)>>>traffic>>>(uplink|downlink)`（忽略 `inbound>>>api>>>...` 与 `outbound>>>...`），严格按 Go 结构体字段发送至 `POST /agent/v1/report`：`{"traffic":[{"node_id":<int>,"key":"<完整user.key>","up":<int>,"down":<int>}],"node_stats":[{"node_id":<int>,"up":<int>,"down":<int>}],"online":[],"results":[{"id":<int>,"ok":<bool>,"output":"<string>"}]}`。
+
+【验证与交付】
+跑通 `npm test`、本地 TLS h2（`stream-one`/`stream-up`/`packet-up`）测试，以及 Mock NodeHub 测试（覆盖整数字段心跳、热重载前流量缓存、空用户停进程、命令即时回传与 `SIGTERM` 刷盘）；线上部署后确认：1）NodeHub 后台该 Serverless 服务器首次上线且显示正确的 `<CC>` 出口 IPv4、无泄露日志；2）从 NodeHub 获取订阅链接并用真实 Xray 实测出口 `loc=<CC>` 且返回 IPv4（非 IPv6）、YouTube 页面/评论（`/youtubei/v1/next`）200 与 25 并发；3）NodeHub 后台成功累计该用户流量且用户停用/超额后自动断开。交付时提醒在 NodeHub 将实际 Cloud Run 域名回填至服务器连接地址与节点 SNI（节点点击「⚡ 一键填入 Cloud Run VLESS-XHTTP 推荐配置」）。

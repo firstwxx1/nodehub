@@ -59,7 +59,7 @@ func (s *Server) scheduler(ctx context.Context) {
 				lastUnlock = time.Now()
 				servers, _ := s.st.ListServers()
 				for _, v := range servers {
-					if v.Online {
+					if v.Online && !v.Serverless {
 						_, _ = s.st.QueueCommand(v.ID, "unlock_test", "")
 					}
 				}
@@ -82,8 +82,10 @@ func (s *Server) checkOffline() {
 	for _, v := range servers {
 		if v.Online && now-v.LastSeen > after {
 			_ = s.st.SetServerOnline(v.ID, false)
-			s.emit("server.offline", "error", fmt.Sprintf("服务器 %s 离线（%d 秒无心跳）", v.Name, now-v.LastSeen),
-				map[string]any{"server_id": v.ID, "name": v.Name, "last_seen": v.LastSeen})
+			if !v.Serverless {
+				s.emit("server.offline", "error", fmt.Sprintf("服务器 %s 离线（%d 秒无心跳）", v.Name, now-v.LastSeen),
+					map[string]any{"server_id": v.ID, "name": v.Name, "last_seen": v.LastSeen})
+			}
 		}
 	}
 }
@@ -178,6 +180,11 @@ func (s *Server) egressIP(n *store.Node, srv *store.Server) string {
 	}
 	if srv.PublicIPv4 != "" {
 		return srv.PublicIPv4
+	}
+	if srv.Serverless {
+		// Serverless gateways (e.g. Cloud Run *.run.app) resolve to Google's ingress Anycast IP,
+		// not the container's egress IP; wait until the container reports public_ipv4 via heartbeat.
+		return ""
 	}
 	if net.ParseIP(srv.Host) != nil {
 		return srv.Host

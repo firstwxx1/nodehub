@@ -1069,3 +1069,331 @@ func TestServerSideSinglePortRelay(t *testing.T) {
 		}
 	}
 }
+
+func TestServerlessCloudRunAndXHTTP(t *testing.T) {
+	s, err := New(Options{DataDir: t.TempDir(), AdminPass: "test-pass-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.st.DB.Close()
+	ts := httptest.NewServer(s.middleware(s.mux))
+	defer ts.Close()
+	c := &client{t: t, srv: ts}
+
+	// 1. Create a Serverless Cloud Run server
+	agentTok := util.RandToken(24)
+	sid, err := s.st.CreateServer(&store.Server{
+		Name: "US-LA-CloudRun", Host: "us-la-node.run.app", Region: "US",
+		Provider: "Google Cloud Run", Enabled: true, Serverless: true, TrafficResetDay: 1,
+	}, util.SHA256Hex(agentTok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := s.st.GetServer(sid)
+	if err != nil || !srv.Serverless {
+		t.Fatalf("serverless flag not persisted: %+v err=%v", srv, err)
+	}
+
+	// Before first heartbeat, egressIP must NOT resolve Cloud Run frontend ingress host
+	if got := s.egressIP(&store.Node{}, srv); got != "" {
+		t.Fatalf("serverless server without reported PublicIPv4 must not resolve ingress host, got %q", got)
+	}
+
+	// 2. Reject invalid XHTTP mode / non-JSON extra
+	badMode := &store.Node{ServerID: sid, Name: "bad1", Core: "xray", Protocol: "vless", Port: 443, Enabled: true,
+		Settings: proto.NodeSettings{Network: "xhttp", Security: "tls", CertMode: "external", XHTTPMode: "bogus"}}
+	if err := s.normalizeNode(badMode); err == nil {
+		t.Fatal("expected invalid xhttp_mode error")
+	}
+	badExtra := &store.Node{ServerID: sid, Name: "bad2", Core: "xray", Protocol: "vless", Port: 443, Enabled: true,
+		Settings: proto.NodeSettings{Network: "xhttp", Security: "tls", CertMode: "external", XHTTPExtra: "[1,2,3]"}}
+	if err := s.normalizeNode(badExtra); err == nil {
+		t.Fatal("expected invalid xhttp_extra non-object error")
+	}
+
+	// 3. Create Cloud Run VLESS-XHTTP node (auto-fills SNI from server host and compacts JSON extra)
+	extraPretty := `{
+		"xmux": {
+			"maxConcurrency": "8-16",
+			"maxConnections": 0,
+			"hMaxRequestTimes": "600-900",
+			"hMaxReusableSecs": "1800-3000"
+		}
+	}`
+	xNode := &store.Node{
+		ServerID: sid, Name: "US-LA-XHTTP", Core: "xray", Protocol: "vless", Port: 443, Enabled: true,
+		Settings: proto.NodeSettings{
+			Network: "xhttp", Path: "/xhttp", Security: "tls", CertMode: "external",
+			ALPN: "h2", XHTTPMode: "stream-one", XHTTPExtra: extraPretty,
+		},
+	}
+	if err := s.normalizeNode(xNode); err != nil {
+		t.Fatalf("normalize xhttp cloudrun node: %v", err)
+	}
+	if xNode.Settings.SNI != "us-la-node.run.app" {
+		t.Fatalf("expected auto-filled SNI, got %q", xNode.Settings.SNI)
+	}
+	if strings.ContainsAny(xNode.Settings.XHTTPExtra, " \n\t") {
+		t.Fatalf("expected compacted XHTTPExtra, got %q", xNode.Settings.XHTTPExtra)
+	}
+	xid, err := s.st.CreateNode(xNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Coexist with gRPC / WS on same external port 443 (distinct route), reject path collisions
+	grpcNode := &store.Node{
+		ServerID: sid, Name: "US-LA-gRPC", Core: "xray", Protocol: "vless", Port: 443, Enabled: true,
+		Settings: proto.NodeSettings{
+			Network: "grpc", ServiceName: "vless-grpc", Security: "tls", CertMode: "external", ALPN: "h2",
+		},
+	}
+	if err := s.normalizeNode(grpcNode); err != nil {
+		t.Fatalf("external TLS gRPC on distinct service should coexist on port 443: %v", err)
+	}
+	if _, err := s.st.CreateNode(grpcNode); err != nil {
+		t.Fatal(err)
+	}
+	// Trailing slash and query string must normalize to the same /xhttp route and be rejected
+	for _, dupPath := range []string{"/xhttp", "/xhttp/", "/xhttp?ed=2048"} {
+		dupNode := &store.Node{
+			ServerID: sid, Name: "US-LA-Dup", Core: "xray", Protocol: "vless", Port: 443, Enabled: true,
+			Settings: proto.NodeSettings{
+				Network: "xhttp", Path: dupPath, Security: "tls", CertMode: "external",
+			},
+		}
+		if err := s.normalizeNode(dupNode); err == nil {
+			t.Fatalf("duplicate external path %q on port 443 must be rejected", dupPath)
+		}
+	}
+	// Empty host acts as wildcard and must conflict with explicit host on the same path
+	wildcardDup := &store.Node{
+		ServerID: sid, Name: "US-LA-Wildcard", Core: "xray", Protocol: "vless", Port: 443, Enabled: true,
+		Settings: proto.NodeSettings{
+			Network: "xhttp", Path: "/xhttp", Security: "tls", CertMode: "external", Host: "", SNI: "",
+		},
+	}
+	if err := s.normalizeNode(wildcardDup); err == nil {
+		t.Fatal("wildcard host duplicate external path on port 443 must be rejected")
+	}
+	// Switching security away from tls must strip stale cert_mode="external" so ports cannot be bypassed
+	switched := *xNode
+	switched.ID = 0
+	switched.Name = "US-LA-Reality"
+	switched.Port = 8443
+	switched.Settings.Network = "tcp"
+	switched.Settings.Security = "reality"
+	if err := s.normalizeNode(&switched); err != nil {
+		t.Fatalf("switching security to reality failed: %v", err)
+	}
+	if switched.Settings.CertMode != "" || switched.Settings.XHTTPMode != "" || switched.Settings.XHTTPExtra != "" {
+		t.Fatalf("stale external/xhttp settings must be cleared on switch: %+v", switched.Settings)
+	}
+	// checkNodePorts must skip external TLS nodes even if port 443 is busy on host
+	s.ports.set(sid, []proto.ListenPort{{Proto: "tcp", Port: 443, Proc: "envoy"}})
+	if err := s.checkNodePorts(xNode, nil); err != nil {
+		t.Fatalf("external TLS node must bypass host port check: %v", err)
+	}
+	// Copying an external TLS node must preserve port 443 and auto-suffix path
+	copyReq := httptest.NewRequest("POST", fmt.Sprintf("/api/nodes/%d/copy", xid), strings.NewReader("{}"))
+	copyReq.SetPathValue("id", fmt.Sprint(xid))
+	copyW := httptest.NewRecorder()
+	s.handleCopyNode(copyW, copyReq, nil)
+	if copyW.Code != 200 {
+		t.Fatalf("copy external node failed: %d %s", copyW.Code, copyW.Body.String())
+	}
+	var copied store.Node
+	if err := json.Unmarshal(copyW.Body.Bytes(), &copied); err != nil {
+		t.Fatal(err)
+	}
+	if copied.Port != 443 || copied.Settings.Path != "/xhttp-2" {
+		t.Fatalf("copied external node should keep port 443 and suffix path, got port=%d path=%q", copied.Port, copied.Settings.Path)
+	}
+	_ = s.st.DeleteNode(copied.ID)
+
+	// 5. Heartbeat -> cold-start scale-to-0 -> wakeup must NOT emit server.offline or recovery alerts
+	//    Meanwhile a regular VPS must still emit server.offline & server.online recovery events.
+	vpsTok := util.RandToken(24)
+	vpsID, err := s.st.CreateServer(&store.Server{
+		Name: "Regular-VPS", Host: "203.0.113.99", Region: "JP", Enabled: true, Serverless: false, TrafficResetDay: 1,
+	}, util.SHA256Hex(vpsTok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Toggle serverless via UpdateServer and verify persistence
+	vpsSrv, _ := s.st.GetServer(vpsID)
+	vpsSrv.Serverless = true
+	if err := s.st.UpdateServer(vpsSrv); err != nil {
+		t.Fatal(err)
+	}
+	if chk, _ := s.st.GetServer(vpsID); !chk.Serverless {
+		t.Fatal("UpdateServer failed to persist serverless=true")
+	}
+	vpsSrv.Serverless = false
+	if err := s.st.UpdateServer(vpsSrv); err != nil {
+		t.Fatal(err)
+	}
+
+	code, hbResp := c.do("POST", "/agent/v1/heartbeat", "Bearer "+agentTok, proto.Heartbeat{
+		AgentVersion: "cloudrun-1.0.0",
+		PublicIPv4:   "34.94.10.20",
+		CoreVersions: map[string]string{"xray": "26.1.0"},
+		CoreRunning:  map[string]bool{"xray": true},
+	})
+	if code != 200 || hbResp["config_version"] == "" {
+		t.Fatalf("initial heartbeat failed: %d %v", code, hbResp)
+	}
+	if code, _ := c.do("POST", "/agent/v1/heartbeat", "Bearer "+vpsTok, proto.Heartbeat{AgentVersion: proto.AgentVersion, PublicIPv4: "203.0.113.99"}); code != 200 {
+		t.Fatalf("vps heartbeat failed: %d", code)
+	}
+	srv, _ = s.st.GetServer(sid)
+	if got := s.egressIP(xNode, srv); got != "34.94.10.20" {
+		t.Fatalf("egressIP should use reported container PublicIPv4, got %q", got)
+	}
+	// Simulate scale-to-zero idle timeout on both serverless & regular VPS
+	_, _ = s.st.DB.Exec(`UPDATE servers SET last_seen=? WHERE id IN (?,?)`, time.Now().Unix()-3600, sid, vpsID)
+	s.checkOffline()
+	srv, _ = s.st.GetServer(sid)
+	if srv.Online {
+		t.Fatal("serverless server should transition to offline/standby after idle")
+	}
+	dash, err := s.dashboardData()
+	if err != nil || dash["servers_standby"] != 1 {
+		t.Fatalf("expected servers_standby=1, got %v err=%v", dash["servers_standby"], err)
+	}
+	// Second heartbeat (wakeup on both)
+	if code, _ := c.do("POST", "/agent/v1/heartbeat", "Bearer "+agentTok, proto.Heartbeat{
+		AgentVersion: "cloudrun-1.0.0", PublicIPv4: "34.94.10.21",
+	}); code != 200 {
+		t.Fatalf("second heartbeat failed: %d", code)
+	}
+	if code, _ := c.do("POST", "/agent/v1/heartbeat", "Bearer "+vpsTok, proto.Heartbeat{
+		AgentVersion: proto.AgentVersion, PublicIPv4: "203.0.113.99",
+	}); code != 200 {
+		t.Fatalf("vps second heartbeat failed: %d", code)
+	}
+	events, _ := s.st.ListEvents(50)
+	crOnline, vpsOffline, vpsOnline := 0, 0, 0
+	for _, ev := range events {
+		if strings.Contains(ev.Message, "US-LA-CloudRun") {
+			if ev.Type == "server.offline" {
+				t.Fatalf("serverless server must not emit server.offline event: %+v", ev)
+			}
+			if ev.Type == "server.online" {
+				crOnline++
+			}
+		}
+		if strings.Contains(ev.Message, "Regular-VPS") {
+			if ev.Type == "server.offline" {
+				vpsOffline++
+			}
+			if ev.Type == "server.online" {
+				vpsOnline++
+			}
+		}
+	}
+	if crOnline != 1 {
+		t.Fatalf("expected only 1 initial server.online event for serverless server, got %d", crOnline)
+	}
+	if vpsOffline != 1 || vpsOnline != 2 {
+		t.Fatalf("regular VPS offline/recovery alerts broken: offline=%d online=%d", vpsOffline, vpsOnline)
+	}
+
+	// 6. Verify Open API & Admin server create/token responses expose serverless + master_url
+	rawKey := "nhk_" + util.RandToken(30)
+	_, _ = s.st.CreateAPIKey("cr-api", rawKey[:10], util.SHA256Hex(rawKey), "read,write", "")
+	if code, srvOut := c.do("GET", "/api/open/v1/servers", "Bearer "+rawKey, nil); code != 200 || !strings.Contains(fmt.Sprint(srvOut), "serverless:true") {
+		t.Fatalf("openListServers missing serverless=true: %d %v", code, srvOut)
+	}
+	tokReq := httptest.NewRequest("POST", fmt.Sprintf("/api/servers/%d/token", sid), nil)
+	tokReq.SetPathValue("id", fmt.Sprint(sid))
+	tokW := httptest.NewRecorder()
+	s.handleResetServerToken(tokW, tokReq, nil)
+	if tokW.Code != 200 || !strings.Contains(tokW.Body.String(), `"master_url"`) || !strings.Contains(tokW.Body.String(), `"serverless":true`) {
+		t.Fatalf("reset token response missing master_url/serverless: %d %s", tokW.Code, tokW.Body.String())
+	}
+	var tokRes struct{ Token string }
+	_ = json.Unmarshal(tokW.Body.Bytes(), &tokRes)
+	agentTok = tokRes.Token
+
+	// 7. Verify user sync, traffic reporting, and V2Ray / Clash / sing-box / Surge subscription output
+	uname := "cruser"
+	limit := int64(1 << 30)
+	u, err := s.createUser(&UserInput{Username: &uname, TrafficLimit: &limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, cfg := c.do("GET", "/agent/v1/config", "Bearer "+agentTok, nil)
+	if code != 200 {
+		t.Fatalf("agent config: %d", code)
+	}
+	cfgNodes := cfg["nodes"].([]any)
+	if len(cfgNodes) != 2 {
+		t.Fatalf("expected 2 nodes (xhttp+grpc), got %d", len(cfgNodes))
+	}
+	// Report 2 GiB traffic on XHTTP node -> user becomes exhausted and disappears from config
+	rep := proto.Report{
+		Traffic:   []proto.TrafficDelta{{NodeID: xid, Key: userKeyLocal(xid, u.ID), Up: 1 << 29, Down: 2 << 30}},
+		NodeStats: []proto.NodeTraffic{{NodeID: xid, Up: 1 << 29, Down: 2 << 30}},
+	}
+	if code, _ := c.do("POST", "/agent/v1/report", "Bearer "+agentTok, rep); code != 200 {
+		t.Fatalf("report: %d", code)
+	}
+	uAfter, _ := s.st.GetUser(u.ID)
+	if uAfter.Status != "exhausted" {
+		t.Fatalf("expected exhausted after Cloud Run traffic report, got %q", uAfter.Status)
+	}
+
+	// Re-enable with more traffic and verify subscription formats
+	uAfter.TrafficLimit = 10 << 30
+	uAfter.Status = "active"
+	_ = s.st.UpdateUser(uAfter)
+
+	sn := subNode{Node: xNode, Name: "🇺🇸 US-LA-XHTTP", Addr: "us-la-node.run.app", Country: "US"}
+	link := shareLink(sn, uAfter)
+	for _, want := range []string{"type=xhttp", "mode=stream-one", "alpn=h2", "security=tls", "sni=us-la-node.run.app", "extra=%7B%22xmux%22"} {
+		if !strings.Contains(link, want) {
+			t.Fatalf("vless xhttp shareLink missing %q: %s", want, link)
+		}
+	}
+	if strings.Contains(link, "allowInsecure=1") {
+		t.Fatalf("external TLS node must not set allowInsecure=1: %s", link)
+	}
+
+	clash := renderClash([]subNode{sn}, uAfter, "NodeHub", true, false)
+	for _, want := range []string{
+		`"network":"xhttp"`,
+		`"mode":"stream-one"`,
+		`"alpn":["h2"]`,
+		`"skip-cert-verify":false`,
+		`"reuse-settings":{"h-max-request-times":"600-900","h-max-reusable-secs":"1800-3000","max-concurrency":"8-16"}`,
+	} {
+		if !strings.Contains(clash, want) {
+			t.Fatalf("clash xhttp config missing %q:\n%s", want, clash)
+		}
+	}
+	if strings.Contains(clash, `"max-connections":0`) {
+		t.Fatalf("clash reuse-settings should omit conflicting max-connections:0 when max-concurrency is set:\n%s", clash)
+	}
+	// Xray range object {"from":8,"to":16} must normalize to "8-16" string, not nested map
+	optsObj := map[string]any{}
+	applyClashXHTTPExtra(optsObj, `{"xmux":{"maxConcurrency":{"from":8,"to":16},"hKeepAlivePeriod":30}}`)
+	rsMap := optsObj["reuse-settings"].(map[string]any)
+	if rsMap["max-concurrency"] != "8-16" || rsMap["h-keep-alive-period"] != int64(30) {
+		t.Fatalf("applyClashXHTTPExtra range normalization mismatch: %+v", rsMap)
+	}
+	// Non-VLESS xhttp must be skipped by Clash Meta
+	vmX := subNode{Node: &store.Node{Protocol: "vmess", Port: 443, Settings: proto.NodeSettings{Network: "xhttp", Path: "/x"}}, Name: "vm", Addr: "a.com"}
+	if p := clashProxy(vmX, uAfter); p != nil {
+		t.Fatalf("vmess+xhttp must not be emitted to Clash Meta: %v", p)
+	}
+	// sing-box & Surge must safely skip xhttp without crashing
+	sbOut := renderSingbox([]subNode{sn}, uAfter, true, false)
+	if !strings.Contains(sbOut, `"outbounds"`) || strings.Contains(sbOut, `"US-LA-XHTTP"`) {
+		t.Fatalf("sing-box should safely skip xhttp node:\n%s", sbOut)
+	}
+	surgeOut := renderSurge([]subNode{sn}, uAfter, "https://example.com/sub/x", true, false)
+	if !strings.Contains(surgeOut, "Proxy = select, Auto, DIRECT") {
+		t.Fatalf("surge should safely skip xhttp and fall back to DIRECT:\n%s", surgeOut)
+	}
+}

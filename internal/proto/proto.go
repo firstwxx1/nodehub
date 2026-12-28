@@ -2,7 +2,7 @@
 package proto
 
 // AgentVersion is bumped whenever the agent changes in a way the master cares about.
-const AgentVersion = "1.3.7"
+const AgentVersion = "1.3.8"
 
 // Heartbeat is sent by the agent every few seconds.
 type Heartbeat struct {
@@ -89,10 +89,12 @@ type NodeSettings struct {
 	Path        string `json:"path,omitempty"`
 	Host        string `json:"host,omitempty"`
 	ServiceName string `json:"service_name,omitempty"`
+	XHTTPMode   string `json:"xhttp_mode,omitempty"`  // auto | stream-one | stream-up | packet-up
+	XHTTPExtra  string `json:"xhttp_extra,omitempty"` // compact JSON object for Xray extra / Clash reuse-settings
 	SNI         string `json:"sni,omitempty"`
 	ALPN        string `json:"alpn,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
-	// TLS certificate: mode self (agent generates self-signed) or file
+	// TLS certificate: self (agent generates self-signed), file, acme, acme_dns, or external (terminated upstream, e.g. Cloud Run / reverse proxy)
 	CertMode string `json:"cert_mode,omitempty"`
 	CertFile string `json:"cert_file,omitempty"`
 	KeyFile  string `json:"key_file,omitempty"`
